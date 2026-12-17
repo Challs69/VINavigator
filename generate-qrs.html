@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NaVI - QR Code Generator</title>
+  <!-- Free client-side QR code generator library -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background-color: #111827;
+      color: #ffffff;
+      padding: 24px;
+      text-align: center;
+    }
+
+    h1 {
+      color: #ffd60a;
+      margin-bottom: 6px;
+    }
+
+    p.subtitle {
+      color: #9ca3af;
+      margin-bottom: 20px;
+    }
+
+    .controls {
+      margin-bottom: 24px;
+    }
+
+    button {
+      background-color: #ffd60a;
+      color: #000000;
+      border: none;
+      padding: 10px 18px;
+      font-size: 1rem;
+      font-weight: 600;
+      border-radius: 8px;
+      cursor: pointer;
+      margin: 4px;
+    }
+
+    button:hover {
+      background-color: #facc15;
+    }
+
+    #qr-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 20px;
+      max-width: 1100px;
+      margin: 0 auto;
+    }
+
+    .qr-card {
+      background-color: #ffffff;
+      color: #000000;
+      border-radius: 12px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+      page-break-inside: avoid;
+    }
+
+    .qr-card h2 {
+      font-size: 1.3rem;
+      margin-bottom: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .qr-card .qr-id {
+      font-size: 0.9rem;
+      color: #4b5563;
+      margin-bottom: 14px;
+      font-family: monospace;
+    }
+
+    .qr-box {
+      padding: 10px;
+      background: #ffffff;
+      border: 2px solid #000000;
+      border-radius: 6px;
+      margin-bottom: 14px;
+    }
+
+    .qr-card button {
+      background-color: #111827;
+      color: #ffd60a;
+      font-size: 0.85rem;
+      padding: 8px 14px;
+    }
+
+    /* Clean print layout for taping QR codes on walls */
+    @media print {
+      body {
+        background: #ffffff;
+        color: #000000;
+        padding: 0;
+      }
+      .controls,
+      p.subtitle,
+      .qr-card button {
+        display: none;
+      }
+      .qr-card {
+        box-shadow: none;
+        border: 2px dashed #000000;
+        margin-bottom: 16px;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <h1>NaVI — QR Code Generator</h1>
+  <p class="subtitle">Generates scannable QR codes matching the location objects in your NaVI app.</p>
+
+  <div class="controls">
+    <button onclick="window.print()">Print All QR Codes</button>
+  </div>
+
+  <div id="qr-grid"></div>
+
+  <script>
+    // Add or edit your NaVI locations here (keys must match your ROUTES object in index.html)
+    const LOCATIONS = {
+      entrance: { label: "Entrance", note: "Main entry door" },
+      corridor: { label: "Corridor", note: "Mid-route checkpoint" },
+      kitchen:  { label: "Kitchen",  note: "Destination" },
+      toilet:   { label: "Toilet",   note: "Destination" },
+      staffRoom:   { label: "Staff Room",   note: "Destination" }
+      // Example college additions:
+      // stairs_top: { label: "First Floor Stairs", note: "Checkpoint" },
+      // lab_101:    { label: "Computer Lab 101",   note: "Destination" }
+    };
+
+    const grid = document.getElementById("qr-grid");
+
+    Object.entries(LOCATIONS).forEach(([id, info]) => {
+      const card = document.createElement("div");
+      card.className = "qr-card";
+
+      const title = document.createElement("h2");
+      title.textContent = info.label;
+
+      const idText = document.createElement("div");
+      idText.className = "qr-id";
+      idText.textContent = `ID: "${id}" • ${info.note}`;
+
+      const qrBox = document.createElement("div");
+      qrBox.className = "qr-box";
+      qrBox.id = `qr-${id}`;
+
+      const downloadBtn = document.createElement("button");
+      downloadBtn.textContent = `Download ${id}.png`;
+      downloadBtn.onclick = () => downloadQR(qrBox, `${id}.png`);
+
+      card.appendChild(title);
+      card.appendChild(idText);
+      card.appendChild(qrBox);
+      card.appendChild(downloadBtn);
+      grid.appendChild(card);
+
+      // Generate high-contrast 220x220 QR code storing the exact lowercase ID
+      new QRCode(qrBox, {
+        text: id,
+        width: 220,
+        height: 220,
+        colorDark: "#000000",
+        colorLight: "#ffffff",
+        correctLevel: QRCode.CorrectLevel.H // Best error correction for indoor scanning
+      });
+    });
+
+    function downloadQR(container, filename) {
+      const canvas = container.querySelector("canvas");
+      const img = container.querySelector("img");
+      let dataUrl = "";
+
+      if (canvas) {
+        dataUrl = canvas.toDataURL("image/png");
+      } else if (img) {
+        dataUrl = img.src;
+      }
+
+      if (!dataUrl) return;
+      const link = document.createElement("a");
+      link.href = dataUrl;
+      link.download = filename;
+      link.click();
+    }
+  </script>
+
+</body>
+</html>
