@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BlindNav 1BHK</title>
+  <title>NaVI - Navigation for Visually Impaired</title>
   <!-- Free open-source QR code scanner -->
   <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
   <style>
@@ -37,21 +37,33 @@
     }
 
     h1 {
-      font-size: 2rem;
+      font-size: 1.9rem;
       color: #ffd60a;
-      margin-bottom: 16px;
+      margin-bottom: 12px;
+    }
+
+    #task-badge {
+      display: none;
+      background-color: #1f2937;
+      border: 1px solid #ffd60a;
+      color: #ffd60a;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 0.9rem;
+      margin-bottom: 14px;
     }
 
     #status {
-      font-size: 1.25rem;
+      font-size: 1.2rem;
       color: #ffffff;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
+      max-width: 340px;
     }
 
     #heard {
-      font-size: 1rem;
+      font-size: 0.95rem;
       color: #aaaaaa;
-      min-height: 1.5rem;
+      min-height: 1.4rem;
       margin-bottom: 16px;
     }
 
@@ -68,7 +80,10 @@
 <body>
 
   <div id="start-screen">
-    <h1>Tap on screen to start listening</h1>
+    <h1 style="font-size: 2.5rem; margin-bottom: 8px;">NaVI</h1>
+    <p style="color: #aaaaaa; margin-bottom: 24px;">Navigation for Visually Impaired</p>
+    <p style="font-size: 1.4rem; color: #ffd60a; margin-bottom: 12px;">Tap on screen to start listening</p>
+    <div id="task-badge"></div>
     <p id="status">Ready</p>
     <p id="heard"></p>
     <div id="reader"></div>
@@ -78,58 +93,206 @@
     const startScreen = document.getElementById("start-screen");
     const statusText = document.getElementById("status");
     const heardText = document.getElementById("heard");
+    const taskBadge = document.getElementById("task-badge");
     const readerEl = document.getElementById("reader");
 
+    // Predefined multi-step routes with mid-route checkpoints
+    const ROUTES = {
+      entrance: {
+        kitchen: [
+          {
+            instruction: "Turn 90 degrees left and walk 7 steps straight.",
+            expectedQR: "corridor"
+          },
+          {
+            instruction: "Checkpoint verified. Turn right and walk straight to the kitchen.",
+            expectedQR: "kitchen"
+          }
+        ],
+        toilet: [
+          {
+            instruction: "Walk 4 steps straight, turn left, and walk 6 steps to the toilet.",
+            expectedQR: "toilet"
+          }
+        ]
+      },
+      corridor: {
+        kitchen: [
+          {
+            instruction: "Turn right and walk straight to the kitchen.",
+            expectedQR: "kitchen"
+          }
+        ],
+        entrance: [
+          {
+            instruction: "Walk 7 steps straight and turn 90 degrees right to the entrance.",
+            expectedQR: "entrance"
+          }
+        ]
+      },
+      kitchen: {
+        entrance: [
+          {
+            instruction: "Exit the kitchen, turn left into the corridor.",
+            expectedQR: "corridor"
+          },
+          {
+            instruction: "Checkpoint verified. Walk 7 steps straight and turn 90 degrees right to the entrance.",
+            expectedQR: "entrance"
+          }
+        ]
+      }
+    };
+
+    // App State
     let started = false;
     let listeningActive = false;
     let cameraRunning = false;
-    let waitingForGuideScan = false;
+    let awaitingDestination = false;
+    let waitingForWalkFallback = false;
+
     let currentLocation = null;
     let lastScannedCode = "";
     let lastScanTime = 0;
 
+    // Active Navigation Task State
+    let activeTask = null;
+    // Format: { start: "entrance", destination: "kitchen", steps: [...], stepIndex: 0 }
+
     let recognition = null;
     let html5QrCode = null;
+    let directionInterval = null;
+    let lastHintTime = 0;
 
     function speak(text, onEndCallback) {
       window.speechSynthesis.cancel();
       const msg = new SpeechSynthesisUtterance(text);
       msg.lang = "en-US";
-      if (onEndCallback) {
-        msg.onend = onEndCallback;
-      }
+      if (onEndCallback) msg.onend = onEndCallback;
       window.speechSynthesis.speak(msg);
     }
 
-    function playBeep() {
+    function playVibrate() {
       if (navigator.vibrate) navigator.vibrate(150);
     }
 
+    function updateTaskBadge() {
+      if (activeTask) {
+        const expected = activeTask.steps[activeTask.stepIndex].expectedQR;
+        taskBadge.style.display = "inline-block";
+        taskBadge.textContent = `Task: → ${activeTask.destination} (next QR: ${expected})`;
+      } else {
+        taskBadge.style.display = "none";
+      }
+    }
+
+    function startNavigationTask(destination) {
+      if (!currentLocation) {
+        speak("Please scan your starting Q R code first.");
+        return;
+      }
+
+      const fromRoutes = ROUTES[currentLocation];
+      if (!fromRoutes || !fromRoutes[destination]) {
+        statusText.textContent = `No route from ${currentLocation} to ${destination}.`;
+        speak(`Sorry, I do not have a saved route from ${currentLocation} to ${destination}.`);
+        return;
+      }
+
+      activeTask = {
+        start: currentLocation,
+        destination: destination,
+        steps: fromRoutes[destination],
+        stepIndex: 0
+      };
+      awaitingDestination = false;
+      waitingForWalkFallback = false;
+      updateTaskBadge();
+
+      const firstStep = activeTask.steps[0].instruction;
+      statusText.textContent = firstStep;
+      speak(firstStep);
+    }
+
+    // Handle every QR scan (works silently in the background during an active task)
     function onScanSuccess(decodedText) {
       const now = Date.now();
       const qrId = decodedText.trim().toLowerCase();
 
-      // Prevent repeating the same QR scan within 4 seconds
-      if (qrId === lastScannedCode && now - lastScanTime < 4000) {
-        return;
-      }
+      // 4-second cooldown for the same QR code
+      if (qrId === lastScannedCode && now - lastScanTime < 4000) return;
       lastScannedCode = qrId;
       lastScanTime = now;
 
-      playBeep();
+      playVibrate();
       currentLocation = qrId;
+      waitingForWalkFallback = false;
 
-      if (qrId === "entrance") {
-        statusText.textContent = "Location: Entrance";
-        speak("Entrance");
-      } else if (waitingForGuideScan) {
-        waitingForGuideScan = false;
-        statusText.textContent = `Location: ${qrId}`;
-        speak(`You are at ${qrId}. Where do you want to go?`);
-      } else {
-        statusText.textContent = `Scanned: ${qrId}`;
-        speak(qrId);
+      // 1. If a navigation task is active, verify checkpoint in the background
+      if (activeTask) {
+        const expected = activeTask.steps[activeTask.stepIndex].expectedQR;
+
+        if (qrId === expected) {
+          // Final destination reached!
+          if (activeTask.stepIndex === activeTask.steps.length - 1) {
+            const doneDest = activeTask.destination;
+            activeTask = null;
+            updateTaskBadge();
+            statusText.textContent = `Reached ${doneDest}!`;
+            speak(`You have reached ${doneDest}.`);
+          } else {
+            // Mid-route checkpoint verified -> speak next instruction
+            activeTask.stepIndex += 1;
+            updateTaskBadge();
+            const nextStep = activeTask.steps[activeTask.stepIndex].instruction;
+            statusText.textContent = nextStep;
+            speak(nextStep);
+          }
+        } else {
+          // Scanned an unexpected QR code during a task
+          statusText.textContent = `Off route! Scanned ${qrId} instead of ${expected}`;
+          speak(`You scanned ${qrId}, which is not ${expected}. Say guide me to recalculate.`);
+        }
+        return;
       }
+
+      // 2. No active task: simply announce where the user is
+      statusText.textContent = `You are in ${qrId}`;
+      speak(`You are in ${qrId}.`);
+    }
+
+    // Optional Left/Right/Center QR direction helper using browser BarcodeDetector
+    function startDirectionalHelper() {
+      if (!("BarcodeDetector" in window)) return;
+
+      const detector = new BarcodeDetector({ formats: ["qr_code"] });
+      directionInterval = setInterval(async () => {
+        if (!cameraRunning || !waitingForWalkFallback) return;
+
+        const video = readerEl.querySelector("video");
+        if (!video || video.readyState < 2) return;
+
+        try {
+          const barcodes = await detector.detect(video);
+          if (barcodes.length > 0) {
+            const now = Date.now();
+            if (now - lastHintTime < 2500) return;
+            lastHintTime = now;
+
+            const box = barcodes[0].boundingBox;
+            const centerX = box.x + box.width / 2;
+            const ratio = centerX / video.videoWidth;
+
+            if (ratio < 0.35) {
+              speak("There is a Q R code on your left side.");
+            } else if (ratio > 0.65) {
+              speak("There is a Q R code on your right side.");
+            } else {
+              speak("Q R code is in front of you. Move slightly closer.");
+            }
+          }
+        } catch (e) {}
+      }, 800);
     }
 
     async function startCamera() {
@@ -138,7 +301,6 @@
         speak("Camera started.");
         return;
       }
-
       try {
         if (!html5QrCode) {
           html5QrCode = new Html5Qrcode("reader");
@@ -150,7 +312,8 @@
           onScanSuccess
         );
         cameraRunning = true;
-        statusText.textContent = "Camera started. Say 'Guide me' to scan.";
+        startDirectionalHelper();
+        statusText.textContent = "Camera started. Scan a QR code or say 'Guide me'.";
         speak("Camera started.");
       } catch (err) {
         readerEl.style.display = "none";
@@ -160,13 +323,17 @@
     }
 
     async function stopCamera(messageText, statusLabel) {
+      if (directionInterval) {
+        clearInterval(directionInterval);
+        directionInterval = null;
+      }
       if (html5QrCode && cameraRunning) {
         try {
           await html5QrCode.stop();
         } catch (e) {}
       }
       cameraRunning = false;
-      waitingForGuideScan = false;
+      waitingForWalkFallback = false;
       readerEl.style.display = "none";
       statusText.textContent = statusLabel;
       speak(messageText);
@@ -192,7 +359,7 @@
         const transcript = lastResult[0].transcript.trim().toLowerCase();
         heardText.textContent = `Heard: "${transcript}"`;
 
-        // Works at any point in time
+        // Global commands (work anytime)
         if (transcript.includes("stop listening")) {
           listeningActive = false;
           recognition.stop();
@@ -208,15 +375,39 @@
           stopCamera("Camera not started.", "Camera not started");
         } else if (transcript.includes("start my camera")) {
           startCamera();
+        } else if (
+          transcript.includes("i have done walking") ||
+          transcript.includes("done walking")
+        ) {
+          if (activeTask) {
+            waitingForWalkFallback = true;
+            lastScannedCode = ""; // allow immediate rescan
+            statusText.textContent = "Try moving around camera to find QR code...";
+            speak("Try moving around camera.");
+          } else {
+            speak("No navigation task is active right now.");
+          }
         } else if (transcript.includes("guide me")) {
           if (!cameraRunning) {
-            statusText.textContent = "Camera is off. Say 'Start my camera' first.";
             speak("Camera is off. Please say start my camera first.");
+          } else if (!currentLocation) {
+            statusText.textContent = "Scan your starting QR code first.";
+            speak("Please scan the Q R code in front of you first.");
           } else {
-            waitingForGuideScan = true;
-            lastScannedCode = ""; // allow immediate rescan
-            statusText.textContent = "Scanning for QR code...";
-            speak("Please point your camera at the Q R code.");
+            awaitingDestination = true;
+            activeTask = null;
+            updateTaskBadge();
+            statusText.textContent = "Where do you wanna go?";
+            speak("Where do you wanna go?");
+          }
+        } else if (awaitingDestination) {
+          // Check spoken destination
+          const knownRooms = ["kitchen", "toilet", "entrance", "corridor"];
+          const matchedRoom = knownRooms.find((room) => transcript.includes(room));
+          if (matchedRoom) {
+            startNavigationTask(matchedRoom);
+          } else {
+            speak("I didn't catch the room name. Please say kitchen, toilet, or entrance.");
           }
         }
       };
@@ -236,12 +427,10 @@
       recognition.start();
     }
 
-    // Try speaking on page load (may be blocked by mobile browsers until first tap)
     window.addEventListener("load", () => {
-      speak("Tap on screen to start listening.");
+      speak("Welcome to NaVI. Tap on screen to start listening.");
     });
 
-    // Unlock audio on first tap, or resume if user previously said "stop listening"
     startScreen.addEventListener("click", () => {
       if (listeningActive) return;
       listeningActive = true;
