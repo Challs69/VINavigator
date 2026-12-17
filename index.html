@@ -6,6 +6,8 @@
   <title>NaVI - Navigation for Visually Impaired</title>
   <!-- Fallback QR scanner for browsers without native BarcodeDetector -->
   <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
+  <!-- ONNX Runtime Web for in-browser YOLOv8n AI QR detection -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js"></script>
   <style>
     * {
       margin: 0;
@@ -62,6 +64,17 @@
       padding: 6px 14px;
       border-radius: 999px;
       font-size: 0.9rem;
+      margin-bottom: 10px;
+    }
+
+    #ai-badge {
+      display: none;
+      background-color: #064e3b;
+      border: 1px solid #10b981;
+      color: #a7f3d0;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.8rem;
       margin-bottom: 12px;
     }
 
@@ -106,6 +119,7 @@
     <h1>NaVI</h1>
     <p class="subtitle">Navigation for Visually Impaired</p>
     <p id="prompt-title">Tap on screen to start listening</p>
+    <div id="ai-badge">AI Spotter: Ready</div>
     <div id="task-badge"></div>
     <p id="status">Ready</p>
     <p id="heard"></p>
@@ -118,6 +132,7 @@
     const statusText = document.getElementById("status");
     const heardText = document.getElementById("heard");
     const taskBadge = document.getElementById("task-badge");
+    const aiBadge = document.getElementById("ai-badge");
     const nativeVideo = document.getElementById("native-video");
     const readerEl = document.getElementById("reader");
 
@@ -191,6 +206,18 @@
     let nativeStream = null;
     let nativeLoopId = null;
     let html5QrCode = null;
+
+    // AI Spotter state (YOLOv8n via ONNX Runtime Web)
+    let aiSession = null;
+    let aiModelReady = false;
+    let aiBusy = false;
+    let aiLoopId = null;
+
+    const AI_INPUT_SIZE = 640; // Standard YOLOv8 input size
+    const aiCanvas = document.createElement("canvas");
+    aiCanvas.width = AI_INPUT_SIZE;
+    aiCanvas.height = AI_INPUT_SIZE;
+    const aiCtx = aiCanvas.getContext("2d", { willReadFrequently: true });
 
     function speak(text, onEndCallback) {
       window.speechSynthesis.cancel();
@@ -294,7 +321,104 @@
       speak(`You are in ${qrId}.`);
     }
 
-    // Native HD full-frame BarcodeDetector loop (primary scanner + directional hints)
+    // Load the .onnx YOLOv8n QR detection model once when camera starts
+    async function loadQrAiModel() {
+      if (aiModelReady || !window.ort) return;
+      try {
+        aiSession = await ort.InferenceSession.create("./qr-detector.onnx", {
+          executionProviders: ["webgpu", "wasm"]
+        });
+        aiModelReady = true;
+        aiBadge.style.display = "inline-block";
+        aiBadge.textContent = "AI Spotter: Loaded (YOLOv8)";
+        console.log("NaVI AI QR Spotter loaded.");
+      } catch (err) {
+        aiBadge.style.display = "inline-block";
+        aiBadge.textContent = "AI Spotter: Off (using BarcodeDetector)";
+        console.log("AI model not found or failed to load:", err);
+      }
+    }
+
+    // Convert current video frame -> [1, 3, 640, 640] Float32 tensor
+    function prepareAiInput(videoEl) {
+      aiCtx.drawImage(videoEl, 0, 0, AI_INPUT_SIZE, AI_INPUT_SIZE);
+      const { data } = aiCtx.getImageData(0, 0, AI_INPUT_SIZE, AI_INPUT_SIZE);
+
+      const size = AI_INPUT_SIZE * AI_INPUT_SIZE;
+      const float32Data = new Float32Array(3 * size);
+
+      for (let i = 0; i < size; i++) {
+        float32Data[i] = data[i * 4] / 255.0;             // R
+        float32Data[size + i] = data[i * 4 + 1] / 255.0;    // G
+        float32Data[2 * size + i] = data[i * 4 + 2] / 255.0; // B
+      }
+
+      return new ort.Tensor("float32", float32Data, [1, 3, AI_INPUT_SIZE, AI_INPUT_SIZE]);
+    }
+
+    // Stage 1: AI Spotter runs at ~2 FPS ONLY when actively seeking a QR code
+    function startAiSpotterLoop() {
+      if (aiLoopId) return;
+
+      aiLoopId = setInterval(async () => {
+        if (!cameraRunning || !aiModelReady || aiBusy) return;
+        if (!isSeekingQR && !waitingForWalkFallback) return;
+
+        const videoEl = usingNativeDetector
+          ? nativeVideo
+          : readerEl.querySelector("video");
+        if (!videoEl || videoEl.readyState < 2) return;
+
+        aiBusy = true;
+        try {
+          const inputTensor = prepareAiInput(videoEl);
+          const feeds = { [aiSession.inputNames[0]]: inputTensor };
+          const results = await aiSession.run(feeds);
+          const output = results[aiSession.outputNames[0]].data;
+
+          // Parse YOLOv8 output [1, 5, 8400] (cx, cy, w, h, confidence)
+          const numBoxes = 8400;
+          let bestConf = 0.45;
+          let bestBox = null;
+
+          for (let i = 0; i < numBoxes; i++) {
+            const conf = output[4 * numBoxes + i];
+            if (conf > bestConf) {
+              bestConf = conf;
+              bestBox = {
+                cx: output[0 * numBoxes + i],
+                cy: output[1 * numBoxes + i],
+                w: output[2 * numBoxes + i],
+                h: output[3 * numBoxes + i]
+              };
+            }
+          }
+
+          const now = Date.now();
+          if (bestBox && now - lastHintTime > 2200) {
+            lastHintTime = now;
+            const xRatio = bestBox.cx / AI_INPUT_SIZE;
+            const sizeRatio = bestBox.w / AI_INPUT_SIZE;
+
+            if (xRatio < 0.35) {
+              speak("Q R code spotted on your left. Turn left and walk closer.");
+            } else if (xRatio > 0.65) {
+              speak("Q R code spotted on your right. Turn right and walk closer.");
+            } else if (sizeRatio < 0.25) {
+              speak("Q R code ahead in the distance. Move forward.");
+            } else {
+              speak("Almost there. Hold steady to scan.");
+            }
+          }
+        } catch (e) {
+          console.log("AI inference error:", e);
+        } finally {
+          aiBusy = false;
+        }
+      }, 500);
+    }
+
+    // Stage 2: Native HD full-frame BarcodeDetector loop (primary decoder + fallback hints)
     function startNativeScanLoop() {
       const detector = new BarcodeDetector({ formats: ["qr_code"] });
 
@@ -309,14 +433,13 @@
             if (barcodes.length > 0) {
               const first = barcodes[0];
 
-              // Decode immediately if value is readable
               if (first.rawValue && first.rawValue.trim() !== "") {
                 onScanSuccess(first.rawValue);
               } else if (
                 (isSeekingQR || waitingForWalkFallback) &&
+                !aiModelReady &&
                 now - lastHintTime > 2200
               ) {
-                // Spotted QR bounding box, guide user closer
                 lastHintTime = now;
                 const box = first.boundingBox;
                 const centerX = box.x + box.width / 2;
@@ -368,7 +491,6 @@
             audio: false
           });
 
-          // Apply continuous autofocus if supported by the camera track
           const [track] = nativeStream.getVideoTracks();
           if (track && track.getCapabilities) {
             const caps = track.getCapabilities();
@@ -389,6 +511,7 @@
           statusText.textContent = "HD Camera started (native). Say 'Guide me'.";
           speak("Camera started.");
           startNativeScanLoop();
+          loadQrAiModel().then(() => startAiSpotterLoop());
           return;
         } catch (err) {
           console.log("Native camera fallback to html5-qrcode:", err);
@@ -414,7 +537,6 @@
               width: { ideal: 1280 },
               height: { ideal: 720 }
             }
-            // No qrbox => scans the entire HD frame
           },
           onScanSuccess
         );
@@ -422,6 +544,7 @@
         usingNativeDetector = false;
         statusText.textContent = "Camera started. Say 'Guide me' to scan.";
         speak("Camera started.");
+        loadQrAiModel().then(() => startAiSpotterLoop());
       } catch (err) {
         readerEl.style.display = "none";
         statusText.textContent = "Camera permission denied or unavailable";
@@ -430,6 +553,10 @@
     }
 
     async function stopCamera(messageText, statusLabel) {
+      if (aiLoopId) {
+        clearInterval(aiLoopId);
+        aiLoopId = null;
+      }
       if (nativeLoopId) {
         clearTimeout(nativeLoopId);
         nativeLoopId = null;
