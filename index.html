@@ -150,6 +150,9 @@
     let cameraRunning = false;
     let awaitingDestination = false;
     let waitingForWalkFallback = false;
+    let isSeekingQR = false;
+    let seekStartTime = 0;
+    let lastNoQrPromptTime = 0;
 
     let currentLocation = null;
     let lastScannedCode = "";
@@ -228,6 +231,15 @@
       currentLocation = qrId;
       waitingForWalkFallback = false;
 
+      // If the user had said "guide me" to find their starting QR code
+      if (isSeekingQR) {
+        isSeekingQR = false;
+        awaitingDestination = true;
+        statusText.textContent = `You are in ${qrId}. Where do you wanna go?`;
+        speak(`You are in ${qrId}. Where do you wanna go?`);
+        return;
+      }
+
       // 1. If a navigation task is active, verify checkpoint in the background
       if (activeTask) {
         const expected = activeTask.steps[activeTask.stepIndex].expectedQR;
@@ -263,37 +275,49 @@
 
     // Optional Left/Right/Center QR direction helper using browser BarcodeDetector
     function startDirectionalHelper() {
-      if (!("BarcodeDetector" in window)) return;
+  if (!("BarcodeDetector" in window)) return;
 
-      const detector = new BarcodeDetector({ formats: ["qr_code"] });
-      directionInterval = setInterval(async () => {
-        if (!cameraRunning || !waitingForWalkFallback) return;
+  const detector = new BarcodeDetector({ formats: ["qr_code"] });
+  directionInterval = setInterval(async () => {
+    if (!cameraRunning || (!isSeekingQR && !waitingForWalkFallback)) return;
 
-        const video = readerEl.querySelector("video");
-        if (!video || video.readyState < 2) return;
+    const video = readerEl.querySelector("video");
+    if (!video || video.readyState < 2) return;
 
-        try {
-          const barcodes = await detector.detect(video);
-          if (barcodes.length > 0) {
-            const now = Date.now();
-            if (now - lastHintTime < 2500) return;
-            lastHintTime = now;
+    const now = Date.now();
 
-            const box = barcodes[0].boundingBox;
-            const centerX = box.x + box.width / 2;
-            const ratio = centerX / video.videoWidth;
+    try {
+      const barcodes = await detector.detect(video);
 
-            if (ratio < 0.35) {
-              speak("There is a Q R code on your left side.");
-            } else if (ratio > 0.65) {
-              speak("There is a Q R code on your right side.");
-            } else {
-              speak("Q R code is in front of you. Move slightly closer.");
-            }
-          }
-        } catch (e) {}
-      }, 800);
-    }
+      if (barcodes.length > 0) {
+        if (now - lastHintTime < 2200) return;
+        lastHintTime = now;
+
+        const box = barcodes[0].boundingBox;
+        const centerX = box.x + box.width / 2;
+        const xRatio = centerX / video.videoWidth;
+        const sizeRatio = box.width / video.videoWidth;
+
+        // Guide left / right first, then guide closer until it scans
+        if (xRatio < 0.35) {
+          speak("Q R code on your left. Turn slightly left and move closer.");
+        } else if (xRatio > 0.65) {
+          speak("Q R code on your right. Turn slightly right and move closer.");
+        } else if (sizeRatio < 0.30) {
+          speak("Q R code is ahead. Approach closer.");
+        } else {
+          speak("Hold steady, scanning.");
+        }
+      } else {
+        // No QR code visible in frame
+        if (now - seekStartTime > 3000 && now - lastNoQrPromptTime > 4500) {
+          lastNoQrPromptTime = now;
+          speak("Try moving your camera around slowly.");
+        }
+      }
+    } catch (e) {}
+  }, 600);
+}
 
     async function startCamera() {
       if (cameraRunning) {
@@ -387,20 +411,27 @@
           } else {
             speak("No navigation task is active right now.");
           }
-        } else if (transcript.includes("guide me")) {
-          if (!cameraRunning) {
-            speak("Camera is off. Please say start my camera first.");
-          } else if (!currentLocation) {
-            statusText.textContent = "Scan your starting QR code first.";
-            speak("Please scan the Q R code in front of you first.");
-          } else {
-            awaitingDestination = true;
-            activeTask = null;
-            updateTaskBadge();
-            statusText.textContent = "Where do you wanna go?";
-            speak("Where do you wanna go?");
-          }
-        } else if (awaitingDestination) {
+        } } else if (transcript.includes("guide me")) {
+  if (!cameraRunning) {
+    speak("Camera is off. Please say start my camera first.");
+  } else if (!currentLocation) {
+    // Start actively seeking the starting QR code
+    isSeekingQR = true;
+    seekStartTime = Date.now();
+    lastNoQrPromptTime = 0;
+    lastScannedCode = "";
+    statusText.textContent = "Searching for QR code...";
+    speak("Searching for a Q R code. Hold your phone straight ahead.");
+  } else {
+    // Already knows starting location -> continue to destination
+    isSeekingQR = false;
+    awaitingDestination = true;
+    activeTask = null;
+    updateTaskBadge();
+    statusText.textContent = "Where do you wanna go?";
+    speak("Where do you wanna go?");
+  }
+} else if (awaitingDestination) {
           // Check spoken destination
           const knownRooms = ["kitchen", "toilet", "entrance", "corridor"];
           const matchedRoom = knownRooms.find((room) => transcript.includes(room));
