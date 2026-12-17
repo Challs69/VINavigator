@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NaVI - Navigation for Visually Impaired</title>
-  <!-- Free open-source QR code scanner -->
+  <!-- Fallback QR scanner for browsers without native BarcodeDetector -->
   <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
   <style>
     * {
@@ -32,14 +32,26 @@
       flex-direction: column;
       justify-content: center;
       align-items: center;
-      padding: 24px;
+      padding: 20px;
       cursor: pointer;
     }
 
     h1 {
-      font-size: 1.9rem;
+      font-size: 2.2rem;
       color: #ffd60a;
-      margin-bottom: 12px;
+      margin-bottom: 4px;
+    }
+
+    .subtitle {
+      font-size: 0.9rem;
+      color: #9ca3af;
+      margin-bottom: 14px;
+    }
+
+    #prompt-title {
+      font-size: 1.2rem;
+      color: #ffd60a;
+      margin-bottom: 10px;
     }
 
     #task-badge {
@@ -50,13 +62,13 @@
       padding: 6px 14px;
       border-radius: 999px;
       font-size: 0.9rem;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
     }
 
     #status {
-      font-size: 1.2rem;
+      font-size: 1.15rem;
       color: #ffffff;
-      margin-bottom: 8px;
+      margin-bottom: 6px;
       max-width: 340px;
     }
 
@@ -64,12 +76,23 @@
       font-size: 0.95rem;
       color: #aaaaaa;
       min-height: 1.4rem;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
     }
 
+    /* Full-frame video container for native BarcodeDetector */
+    #native-video {
+      width: 100%;
+      max-width: 420px;
+      border-radius: 12px;
+      border: 2px solid #ffd60a;
+      display: none;
+      object-fit: cover;
+    }
+
+    /* Fallback container for html5-qrcode */
     #reader {
       width: 100%;
-      max-width: 320px;
+      max-width: 420px;
       border-radius: 12px;
       overflow: hidden;
       border: 2px solid #ffd60a;
@@ -80,12 +103,13 @@
 <body>
 
   <div id="start-screen">
-    <h1 style="font-size: 2.5rem; margin-bottom: 8px;">NaVI</h1>
-    <p style="color: #aaaaaa; margin-bottom: 24px;">Navigation for Visually Impaired</p>
-    <p style="font-size: 1.4rem; color: #ffd60a; margin-bottom: 12px;">Tap on screen to start listening</p>
+    <h1>NaVI</h1>
+    <p class="subtitle">Navigation for Visually Impaired</p>
+    <p id="prompt-title">Tap on screen to start listening</p>
     <div id="task-badge"></div>
     <p id="status">Ready</p>
     <p id="heard"></p>
+    <video id="native-video" playsinline muted autoplay></video>
     <div id="reader"></div>
   </div>
 
@@ -94,6 +118,7 @@
     const statusText = document.getElementById("status");
     const heardText = document.getElementById("heard");
     const taskBadge = document.getElementById("task-badge");
+    const nativeVideo = document.getElementById("native-video");
     const readerEl = document.getElementById("reader");
 
     // Predefined multi-step routes with mid-route checkpoints
@@ -148,24 +173,24 @@
     let started = false;
     let listeningActive = false;
     let cameraRunning = false;
+    let usingNativeDetector = false;
+
     let awaitingDestination = false;
-    let waitingForWalkFallback = false;
     let isSeekingQR = false;
+    let waitingForWalkFallback = false;
     let seekStartTime = 0;
     let lastNoQrPromptTime = 0;
+    let lastHintTime = 0;
 
     let currentLocation = null;
     let lastScannedCode = "";
     let lastScanTime = 0;
-
-    // Active Navigation Task State
     let activeTask = null;
-    // Format: { start: "entrance", destination: "kitchen", steps: [...], stepIndex: 0 }
 
     let recognition = null;
+    let nativeStream = null;
+    let nativeLoopId = null;
     let html5QrCode = null;
-    let directionInterval = null;
-    let lastHintTime = 0;
 
     function speak(text, onEndCallback) {
       window.speechSynthesis.cancel();
@@ -210,6 +235,7 @@
       };
       awaitingDestination = false;
       waitingForWalkFallback = false;
+      isSeekingQR = false;
       updateTaskBadge();
 
       const firstStep = activeTask.steps[0].instruction;
@@ -217,12 +243,10 @@
       speak(firstStep);
     }
 
-    // Handle every QR scan (works silently in the background during an active task)
     function onScanSuccess(decodedText) {
       const now = Date.now();
       const qrId = decodedText.trim().toLowerCase();
 
-      // 4-second cooldown for the same QR code
       if (qrId === lastScannedCode && now - lastScanTime < 4000) return;
       lastScannedCode = qrId;
       lastScanTime = now;
@@ -231,7 +255,7 @@
       currentLocation = qrId;
       waitingForWalkFallback = false;
 
-      // If the user had said "guide me" to find their starting QR code
+      // If user said "guide me" to find their starting QR code
       if (isSeekingQR) {
         isSeekingQR = false;
         awaitingDestination = true;
@@ -240,12 +264,11 @@
         return;
       }
 
-      // 1. If a navigation task is active, verify checkpoint in the background
+      // If a navigation task is active, verify checkpoint
       if (activeTask) {
         const expected = activeTask.steps[activeTask.stepIndex].expectedQR;
 
         if (qrId === expected) {
-          // Final destination reached!
           if (activeTask.stepIndex === activeTask.steps.length - 1) {
             const doneDest = activeTask.destination;
             activeTask = null;
@@ -253,7 +276,6 @@
             statusText.textContent = `Reached ${doneDest}!`;
             speak(`You have reached ${doneDest}.`);
           } else {
-            // Mid-route checkpoint verified -> speak next instruction
             activeTask.stepIndex += 1;
             updateTaskBadge();
             const nextStep = activeTask.steps[activeTask.stepIndex].instruction;
@@ -261,63 +283,70 @@
             speak(nextStep);
           }
         } else {
-          // Scanned an unexpected QR code during a task
           statusText.textContent = `Off route! Scanned ${qrId} instead of ${expected}`;
           speak(`You scanned ${qrId}, which is not ${expected}. Say guide me to recalculate.`);
         }
         return;
       }
 
-      // 2. No active task: simply announce where the user is
+      // No active task: announce location
       statusText.textContent = `You are in ${qrId}`;
       speak(`You are in ${qrId}.`);
     }
 
-    // Optional Left/Right/Center QR direction helper using browser BarcodeDetector
-    function startDirectionalHelper() {
-  if (!("BarcodeDetector" in window)) return;
+    // Native HD full-frame BarcodeDetector loop (primary scanner + directional hints)
+    function startNativeScanLoop() {
+      const detector = new BarcodeDetector({ formats: ["qr_code"] });
 
-  const detector = new BarcodeDetector({ formats: ["qr_code"] });
-  directionInterval = setInterval(async () => {
-    if (!cameraRunning || (!isSeekingQR && !waitingForWalkFallback)) return;
+      async function scanFrame() {
+        if (!cameraRunning || !usingNativeDetector) return;
 
-    const video = readerEl.querySelector("video");
-    if (!video || video.readyState < 2) return;
+        if (nativeVideo.readyState >= 2) {
+          try {
+            const barcodes = await detector.detect(nativeVideo);
+            const now = Date.now();
 
-    const now = Date.now();
+            if (barcodes.length > 0) {
+              const first = barcodes[0];
 
-    try {
-      const barcodes = await detector.detect(video);
+              // Decode immediately if value is readable
+              if (first.rawValue && first.rawValue.trim() !== "") {
+                onScanSuccess(first.rawValue);
+              } else if (
+                (isSeekingQR || waitingForWalkFallback) &&
+                now - lastHintTime > 2200
+              ) {
+                // Spotted QR bounding box, guide user closer
+                lastHintTime = now;
+                const box = first.boundingBox;
+                const centerX = box.x + box.width / 2;
+                const xRatio = centerX / nativeVideo.videoWidth;
+                const sizeRatio = box.width / nativeVideo.videoWidth;
 
-      if (barcodes.length > 0) {
-        if (now - lastHintTime < 2200) return;
-        lastHintTime = now;
-
-        const box = barcodes[0].boundingBox;
-        const centerX = box.x + box.width / 2;
-        const xRatio = centerX / video.videoWidth;
-        const sizeRatio = box.width / video.videoWidth;
-
-        // Guide left / right first, then guide closer until it scans
-        if (xRatio < 0.35) {
-          speak("Q R code on your left. Turn slightly left and move closer.");
-        } else if (xRatio > 0.65) {
-          speak("Q R code on your right. Turn slightly right and move closer.");
-        } else if (sizeRatio < 0.30) {
-          speak("Q R code is ahead. Approach closer.");
-        } else {
-          speak("Hold steady, scanning.");
+                if (xRatio < 0.35) {
+                  speak("Q R code on your left. Turn slightly left and move closer.");
+                } else if (xRatio > 0.65) {
+                  speak("Q R code on your right. Turn slightly right and move closer.");
+                } else if (sizeRatio < 0.25) {
+                  speak("Q R code ahead. Approach closer.");
+                }
+              }
+            } else if (
+              (isSeekingQR || waitingForWalkFallback) &&
+              now - seekStartTime > 3000 &&
+              now - lastNoQrPromptTime > 4500
+            ) {
+              lastNoQrPromptTime = now;
+              speak("Try moving your camera around slowly.");
+            }
+          } catch (e) {}
         }
-      } else {
-        // No QR code visible in frame
-        if (now - seekStartTime > 3000 && now - lastNoQrPromptTime > 4500) {
-          lastNoQrPromptTime = now;
-          speak("Try moving your camera around slowly.");
-        }
+
+        nativeLoopId = setTimeout(scanFrame, 120);
       }
-    } catch (e) {}
-  }, 600);
-}
+
+      scanFrame();
+    }
 
     async function startCamera() {
       if (cameraRunning) {
@@ -325,19 +354,73 @@
         speak("Camera started.");
         return;
       }
+
+      // Priority 1: Native BarcodeDetector with HD full-frame video & continuous autofocus
+      if ("BarcodeDetector" in window) {
+        try {
+          nativeStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: "environment" },
+              width: { ideal: 1920, min: 1280 },
+              height: { ideal: 1080, min: 720 },
+              focusMode: "continuous"
+            },
+            audio: false
+          });
+
+          // Apply continuous autofocus if supported by the camera track
+          const [track] = nativeStream.getVideoTracks();
+          if (track && track.getCapabilities) {
+            const caps = track.getCapabilities();
+            if (caps.focusMode && caps.focusMode.includes("continuous")) {
+              try {
+                await track.applyConstraints({
+                  advanced: [{ focusMode: "continuous" }]
+                });
+              } catch (e) {}
+            }
+          }
+
+          nativeVideo.srcObject = nativeStream;
+          nativeVideo.style.display = "block";
+          readerEl.style.display = "none";
+          cameraRunning = true;
+          usingNativeDetector = true;
+          statusText.textContent = "HD Camera started (native). Say 'Guide me'.";
+          speak("Camera started.");
+          startNativeScanLoop();
+          return;
+        } catch (err) {
+          console.log("Native camera fallback to html5-qrcode:", err);
+        }
+      }
+
+      // Priority 2: Fallback html5-qrcode (full frame, no small qrbox crop)
       try {
         if (!html5QrCode) {
-          html5QrCode = new Html5Qrcode("reader");
+          html5QrCode = new Html5Qrcode("reader", {
+            experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+          });
         }
         readerEl.style.display = "block";
+        nativeVideo.style.display = "none";
+
         await html5QrCode.start(
           { facingMode: "environment" },
-          { fps: 10, qrbox: { width: 220, height: 220 } },
+          {
+            fps: 15,
+            videoConstraints: {
+              facingMode: { ideal: "environment" },
+              width: { ideal: 1280 },
+              height: { ideal: 720 }
+            }
+            // No qrbox => scans the entire HD frame
+          },
           onScanSuccess
         );
         cameraRunning = true;
-        startDirectionalHelper();
-        statusText.textContent = "Camera started. Scan a QR code or say 'Guide me'.";
+        usingNativeDetector = false;
+        statusText.textContent = "Camera started. Say 'Guide me' to scan.";
         speak("Camera started.");
       } catch (err) {
         readerEl.style.display = "none";
@@ -347,18 +430,27 @@
     }
 
     async function stopCamera(messageText, statusLabel) {
-      if (directionInterval) {
-        clearInterval(directionInterval);
-        directionInterval = null;
+      if (nativeLoopId) {
+        clearTimeout(nativeLoopId);
+        nativeLoopId = null;
       }
-      if (html5QrCode && cameraRunning) {
+      if (nativeStream) {
+        nativeStream.getTracks().forEach((t) => t.stop());
+        nativeStream = null;
+      }
+      nativeVideo.srcObject = null;
+      nativeVideo.style.display = "none";
+
+      if (html5QrCode && cameraRunning && !usingNativeDetector) {
         try {
           await html5QrCode.stop();
         } catch (e) {}
       }
-      cameraRunning = false;
-      waitingForWalkFallback = false;
       readerEl.style.display = "none";
+      cameraRunning = false;
+      usingNativeDetector = false;
+      isSeekingQR = false;
+      waitingForWalkFallback = false;
       statusText.textContent = statusLabel;
       speak(messageText);
     }
@@ -383,7 +475,6 @@
         const transcript = lastResult[0].transcript.trim().toLowerCase();
         heardText.textContent = `Heard: "${transcript}"`;
 
-        // Global commands (work anytime)
         if (transcript.includes("stop listening")) {
           listeningActive = false;
           recognition.stop();
@@ -405,34 +496,33 @@
         ) {
           if (activeTask) {
             waitingForWalkFallback = true;
-            lastScannedCode = ""; // allow immediate rescan
+            seekStartTime = Date.now();
+            lastNoQrPromptTime = 0;
+            lastScannedCode = "";
             statusText.textContent = "Try moving around camera to find QR code...";
             speak("Try moving around camera.");
           } else {
             speak("No navigation task is active right now.");
           }
-        }  else if (transcript.includes("guide me")) {
-  if (!cameraRunning) {
-    speak("Camera is off. Please say start my camera first.");
-  } else if (!currentLocation) {
-    // Start actively seeking the starting QR code
-    isSeekingQR = true;
-    seekStartTime = Date.now();
-    lastNoQrPromptTime = 0;
-    lastScannedCode = "";
-    statusText.textContent = "Searching for QR code...";
-    speak("Searching for a Q R code. Hold your phone straight ahead.");
-  } else {
-    // Already knows starting location -> continue to destination
-    isSeekingQR = false;
-    awaitingDestination = true;
-    activeTask = null;
-    updateTaskBadge();
-    statusText.textContent = "Where do you wanna go?";
-    speak("Where do you wanna go?");
-  }
-} else if (awaitingDestination) {
-          // Check spoken destination
+        } else if (transcript.includes("guide me")) {
+          if (!cameraRunning) {
+            speak("Camera is off. Please say start my camera first.");
+          } else if (!currentLocation) {
+            isSeekingQR = true;
+            seekStartTime = Date.now();
+            lastNoQrPromptTime = 0;
+            lastScannedCode = "";
+            statusText.textContent = "Searching for QR code...";
+            speak("Searching for a Q R code. Hold your phone straight ahead.");
+          } else {
+            isSeekingQR = false;
+            awaitingDestination = true;
+            activeTask = null;
+            updateTaskBadge();
+            statusText.textContent = "Where do you wanna go?";
+            speak("Where do you wanna go?");
+          }
+        } else if (awaitingDestination) {
           const knownRooms = ["kitchen", "toilet", "entrance", "corridor"];
           const matchedRoom = knownRooms.find((room) => transcript.includes(room));
           if (matchedRoom) {
