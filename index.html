@@ -2,701 +2,1692 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NaVI - Navigation for Visually Impaired</title>
-  <!-- Fallback QR scanner for browsers without native BarcodeDetector -->
-  <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
-  <!-- ONNX Runtime Web for in-browser YOLOv8n AI QR detection -->
-  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <meta name="description" content="NaVI — Voice-guided indoor navigation PWA for visually impaired users using QR checkpoints and YOLOv8n." />
+  <title>NaVI — Navigation for Visually Impaired</title>
+
+  <!--
+    =========================================================================
+    HTTPS & MOBILE PWA NOTES
+    =========================================================================
+    1. Mobile browsers (Chrome Android, Safari iOS) strictly require a Secure
+       Context (https:// or http://localhost) for:
+       - Camera access (navigator.mediaDevices.getUserMedia)
+       - Web Speech API (SpeechRecognition)
+       - WebGPU / Service Workers / PWA installability
+    2. Do NOT open via http://<local-ip>:port on a phone — getUserMedia will
+       be undefined or blocked. Instead, serve over HTTPS (e.g. mkcert,
+       Caddy, ngrok/Cloudflare Tunnel, GitHub Pages, or Netlify) or test via
+       USB debugging with `adb reverse tcp:8080 tcp:8080` -> http://localhost:8080.
+    3. Place your YOLOv8n ONNX model at `./qr-detector.onnx` in the same
+       folder as this `index.html`.
+    =========================================================================
+  -->
+
+  <!-- Inline PWA Manifest (keeps app strictly single-file with zero 404s) -->
+  <link
+    rel="manifest"
+    href='data:application/manifest+json,{"name":"NaVI - Navigation for Visually Impaired","short_name":"NaVI","start_url":".","display":"standalone","background_color":"#000000","theme_color":"#000000","orientation":"portrait","icons":[{"src":"data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 192 192%27%3E%3Crect width=%27192%27 height=%27192%27 rx=%2732%27 fill=%27%23000000%27/%3E%3Ccircle cx=%2796%27 cy=%2796%27 r=%2764%27 fill=%27none%27 stroke=%27%23ffd60a%27 stroke-width=%2716%27/%3E%3Ctext x=%2796%27 y=%27114%27 font-family=%27sans-serif%27 font-size=%2752%27 font-weight=%27bold%27 fill=%27%23ffd60a%27 text-anchor=%27middle%27%3ENaVI%3C/text%3E%3C/svg%3E","sizes":"192x192","type":"image/svg+xml"}]}'
+  />
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23000000'/%3E%3Ctext x='32' y='41' font-family='sans-serif' font-size='20' font-weight='bold' fill='%23ffd60a' text-anchor='middle'%3ENaVI%3C/text%3E%3C/svg%3E"
+  />
+
+  <!-- Stage 1: ONNX Runtime Web (WebGPU + WASM bundle) -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.webgpu.min.js"></script>
+  <!-- Stage 2 Fallback: html5-qrcode for browsers without native BarcodeDetector -->
+  <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+
   <style>
+    :root {
+      --bg: #000000;
+      --surface: #111111;
+      --text: #ffffff;
+      --accent: #ffd60a;
+      --border: #333333;
+      --muted: #cccccc;
+    }
+
     * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html,
+    body {
       margin: 0;
       padding: 0;
-      box-sizing: border-box;
+      min-height: 100%;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.45;
     }
 
-    body {
-      background-color: #000000;
-      color: #ffffff;
-      font-family: system-ui, -apple-system, sans-serif;
-      min-height: 100vh;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      text-align: center;
-      user-select: none;
-    }
-
+    /* Full-screen accessible tap target on launch and when listening is paused */
     #start-screen {
-      width: 100%;
-      min-height: 100vh;
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      background-color: var(--bg);
+      color: var(--text);
       display: flex;
       flex-direction: column;
-      justify-content: center;
       align-items: center;
-      padding: 20px;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
       cursor: pointer;
+      border: 6px solid var(--accent);
     }
 
-    h1 {
-      font-size: 2.2rem;
-      color: #ffd60a;
-      margin-bottom: 4px;
-    }
-
-    .subtitle {
-      font-size: 0.9rem;
-      color: #9ca3af;
-      margin-bottom: 14px;
-    }
-
-    #prompt-title {
-      font-size: 1.2rem;
-      color: #ffd60a;
-      margin-bottom: 10px;
-    }
-
-    #task-badge {
+    #start-screen.hidden {
       display: none;
-      background-color: #1f2937;
-      border: 1px solid #ffd60a;
-      color: #ffd60a;
-      padding: 6px 14px;
+    }
+
+    .start-logo {
+      font-size: clamp(3rem, 12vw, 5rem);
+      font-weight: 900;
+      color: var(--accent);
+      letter-spacing: 0.04em;
+      margin: 0 0 12px 0;
+    }
+
+    .start-subtitle {
+      font-size: clamp(1.25rem, 4.5vw, 1.75rem);
+      font-weight: 700;
+      color: var(--text);
+      margin: 0 0 28px 0;
+      max-width: 24ch;
+    }
+
+    .start-cta {
+      display: inline-block;
+      padding: 18px 28px;
+      border-radius: 16px;
+      background-color: var(--accent);
+      color: #000000;
+      font-size: clamp(1.2rem, 4vw, 1.5rem);
+      font-weight: 900;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    /* Main Layout */
+    main {
+      max-width: 480px;
+      margin: 0 auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 2px solid var(--accent);
+      padding-bottom: 10px;
+    }
+
+    .brand {
+      font-size: 1.75rem;
+      font-weight: 900;
+      color: var(--accent);
+      margin: 0;
+    }
+
+    .mic-pill {
+      padding: 6px 12px;
       border-radius: 999px;
-      font-size: 0.9rem;
-      margin-bottom: 10px;
-    }
-
-    #ai-badge {
-      display: none;
-      background-color: #064e3b;
-      border: 1px solid #10b981;
-      color: #a7f3d0;
-      padding: 4px 12px;
-      border-radius: 999px;
-      font-size: 0.8rem;
-      margin-bottom: 12px;
-    }
-
-    #status {
-      font-size: 1.15rem;
-      color: #ffffff;
-      margin-bottom: 6px;
-      max-width: 340px;
-    }
-
-    #heard {
       font-size: 0.95rem;
-      color: #aaaaaa;
-      min-height: 1.4rem;
-      margin-bottom: 14px;
+      font-weight: 800;
+      border: 2px solid var(--accent);
+      color: var(--accent);
+      background: var(--bg);
     }
 
-    /* Full-frame video container for native BarcodeDetector */
+    .mic-pill.active {
+      background: var(--accent);
+      color: #000000;
+    }
+
+    /* Status Badges */
+    .badges {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .badge {
+      background-color: var(--surface);
+      border: 2px solid var(--border);
+      border-left: 6px solid var(--accent);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 1.1rem;
+      font-weight: 700;
+      word-break: break-word;
+    }
+
+    .badge-label {
+      color: var(--accent);
+      font-size: 0.9rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      display: block;
+      margin-bottom: 2px;
+    }
+
+    #status-text {
+      font-size: 1.25rem;
+      color: var(--text);
+    }
+
+    #transcript-badge {
+      color: var(--accent);
+    }
+
+    /* =========================================================================
+       LIVE CAMERA PREVIEW & YOLOv8n OVERLAY CANVAS
+       ========================================================================= */
+    .camera-section {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      width: 100%;
+    }
+
+    #camera-frame {
+      width: 100%;
+      max-width: 420px;
+      min-height: 260px;
+      background-color: #080808;
+      border: 3px solid var(--accent);
+      border-radius: 16px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    #camera-placeholder {
+      padding: 24px;
+      text-align: center;
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: var(--muted);
+      z-index: 2;
+    }
+
     #native-video {
       width: 100%;
       max-width: 420px;
-      border-radius: 12px;
-      border: 2px solid #ffd60a;
+      min-height: 260px;
+      height: auto;
       display: none;
       object-fit: cover;
+      border-radius: 13px;
+      background-color: #000000;
     }
 
-    /* Fallback container for html5-qrcode */
     #reader {
       width: 100%;
       max-width: 420px;
-      border-radius: 12px;
-      overflow: hidden;
-      border: 2px solid #ffd60a;
+      min-height: 260px;
       display: none;
+    }
+
+    #reader video {
+      width: 100% !important;
+      min-height: 260px;
+      height: auto !important;
+      object-fit: cover;
+      border-radius: 13px;
+      display: block;
+    }
+
+    /* Transparent canvas layered directly over the live camera preview */
+    #overlay-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 5;
+      border-radius: 13px;
+    }
+
+    /* Voice Command Quick Reference */
+    .commands-help {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 0.95rem;
+      color: var(--muted);
+    }
+
+    .commands-help strong {
+      color: var(--accent);
+    }
+
+    .commands-help ul {
+      margin: 6px 0 0 18px;
+      padding: 0;
+    }
+
+    .commands-help li {
+      margin-bottom: 4px;
     }
   </style>
 </head>
 <body>
 
-  <div id="start-screen">
-    <h1>NaVI</h1>
-    <p class="subtitle">Navigation for Visually Impaired</p>
-    <p id="prompt-title">Tap on screen to start listening</p>
-    <div id="ai-badge">AI Spotter: Ready</div>
-    <div id="task-badge"></div>
-    <p id="status">Ready</p>
-    <p id="heard"></p>
-    <video id="native-video" playsinline muted autoplay></video>
-    <div id="reader"></div>
+  <!-- Full-screen tap target for visually impaired users -->
+  <div
+    id="start-screen"
+    role="button"
+    tabindex="0"
+    aria-label="Tap anywhere on the screen to start listening"
+  >
+    <h1 class="start-logo">NaVI</h1>
+    <p id="start-prompt" class="start-subtitle">Click anywhere to start listening</p>
+    <span class="start-cta">Tap Screen to Activate</span>
   </div>
 
+  <main aria-label="NaVI Navigation Dashboard">
+    <header>
+      <h2 class="brand">NaVI</h2>
+      <div id="mic-pill" class="mic-pill" aria-live="polite">Mic: Off</div>
+    </header>
+
+    <section class="badges" aria-label="Navigation Status">
+      <div class="badge">
+        <span class="badge-label">Status</span>
+        <span id="status-text" aria-live="polite">Waiting for tap to start...</span>
+      </div>
+
+      <div class="badge">
+        <span class="badge-label">AI Status</span>
+        <span id="ai-badge" aria-live="polite">AI Spotter: Off</span>
+      </div>
+
+      <div class="badge">
+        <span class="badge-label">Active Navigation</span>
+        <span id="task-badge" aria-live="polite">Task: None</span>
+      </div>
+
+      <div class="badge">
+        <span class="badge-label">Speech Transcript</span>
+        <span id="transcript-badge" aria-live="polite">Heard: "..."</span>
+      </div>
+    </section>
+
+    <section class="camera-section" aria-label="Live Camera Preview">
+      <div id="camera-frame">
+        <div id="camera-placeholder">Camera is OFF. Say "start camera".</div>
+        <video id="native-video" playsinline muted autoplay></video>
+        <div id="reader"></div>
+        <!-- Visual overlay canvas for YOLOv8n QR bounding box and center guide line -->
+        <canvas id="overlay-canvas" aria-hidden="true"></canvas>
+      </div>
+    </section>
+
+    <section class="commands-help" aria-label="Supported Voice Commands">
+      <strong>Voice Commands:</strong>
+      <ul>
+        <li>"Start camera" / "Stop my camera"</li>
+        <li>"Guide me" or "I am at [place]"</li>
+        <li>"Tell me the route again"</li>
+        <li>"I have done walking" / "Done walking"</li>
+        <li>"Stop listening" (tap screen to resume)</li>
+      </ul>
+    </section>
+  </main>
+
   <script>
-    const startScreen = document.getElementById("start-screen");
-    const statusText = document.getElementById("status");
-    const heardText = document.getElementById("heard");
-    const taskBadge = document.getElementById("task-badge");
-    const aiBadge = document.getElementById("ai-badge");
-    const nativeVideo = document.getElementById("native-video");
-    const readerEl = document.getElementById("reader");
+    (() => {
+      "use strict";
 
-    // Predefined multi-step routes with mid-route checkpoints
-    const ROUTES = {
-      entrance: {
-        kitchen: [
-          {
-            instruction: "Turn 90 degrees left and walk 7 steps straight.",
-            expectedQR: "corridor"
-          },
-          {
-            instruction: "Checkpoint verified. Turn right and walk straight to the kitchen.",
-            expectedQR: "kitchen"
-          }
-        ],
-        toilet: [
-          {
-            instruction: "Walk 4 steps straight, turn left, and walk 6 steps to the toilet.",
-            expectedQR: "toilet"
-          }
-        ]
-      },
-      corridor: {
-        kitchen: [
-          {
-            instruction: "Turn right and walk straight to the kitchen.",
-            expectedQR: "kitchen"
-          }
-        ],
-        entrance: [
-          {
-            instruction: "Walk 7 steps straight and turn 90 degrees right to the entrance.",
-            expectedQR: "entrance"
-          }
-        ]
-      },
-      kitchen: {
-        entrance: [
-          {
-            instruction: "Exit the kitchen, turn left into the corridor.",
-            expectedQR: "corridor"
-          },
-          {
-            instruction: "Checkpoint verified. Walk 7 steps straight and turn 90 degrees right to the entrance.",
-            expectedQR: "entrance"
-          }
-        ]
-      }
-    };
+      /* =======================================================================
+       * 1. PLACE ALIASES & ROUTES CONFIGURATION
+       *    -> Replace placeholder test rooms below with your SPDC 1st floor
+       *       QR checkpoint IDs, aliases, and step-by-step instructions.
+       * ======================================================================= */
 
-    // App State
-    let started = false;
-    let listeningActive = false;
-    let cameraRunning = false;
-    let usingNativeDetector = false;
-
-    let awaitingDestination = false;
-    let isSeekingQR = false;
-    let waitingForWalkFallback = false;
-    let seekStartTime = 0;
-    let lastNoQrPromptTime = 0;
-    let lastHintTime = 0;
-
-    let currentLocation = null;
-    let lastScannedCode = "";
-    let lastScanTime = 0;
-    let activeTask = null;
-
-    let recognition = null;
-    let nativeStream = null;
-    let nativeLoopId = null;
-    let html5QrCode = null;
-
-    // AI Spotter state (YOLOv8n via ONNX Runtime Web)
-    let aiSession = null;
-    let aiModelReady = false;
-    let aiBusy = false;
-    let aiLoopId = null;
-
-    const AI_INPUT_SIZE = 640; // Standard YOLOv8 input size
-    const aiCanvas = document.createElement("canvas");
-    aiCanvas.width = AI_INPUT_SIZE;
-    aiCanvas.height = AI_INPUT_SIZE;
-    const aiCtx = aiCanvas.getContext("2d", { willReadFrequently: true });
-
-    function speak(text, onEndCallback) {
-      window.speechSynthesis.cancel();
-      const msg = new SpeechSynthesisUtterance(text);
-      msg.lang = "en-US";
-      if (onEndCallback) msg.onend = onEndCallback;
-      window.speechSynthesis.speak(msg);
-    }
-
-    function playVibrate() {
-      if (navigator.vibrate) navigator.vibrate(150);
-    }
-
-    function updateTaskBadge() {
-      if (activeTask) {
-        const expected = activeTask.steps[activeTask.stepIndex].expectedQR;
-        taskBadge.style.display = "inline-block";
-        taskBadge.textContent = `Task: → ${activeTask.destination} (next QR: ${expected})`;
-      } else {
-        taskBadge.style.display = "none";
-      }
-    }
-
-    function startNavigationTask(destination) {
-      if (!currentLocation) {
-        speak("Please scan your starting Q R code first.");
-        return;
-      }
-
-      const fromRoutes = ROUTES[currentLocation];
-      if (!fromRoutes || !fromRoutes[destination]) {
-        statusText.textContent = `No route from ${currentLocation} to ${destination}.`;
-        speak(`Sorry, I do not have a saved route from ${currentLocation} to ${destination}.`);
-        return;
-      }
-
-      activeTask = {
-        start: currentLocation,
-        destination: destination,
-        steps: fromRoutes[destination],
-        stepIndex: 0
+      /**
+       * Maps spoken speech-to-text variations and QR payload variants
+       * to canonical checkpoint names used in ROUTES.
+       *
+       * TO ADD SPDC 1ST FLOOR ALIASES:
+       *   Add canonical key (matching QR code text) -> array of spoken aliases.
+       *   Example:
+       *   "spdc lab 1": ["spdc lab 1", "lab 1", "first lab", "computer lab"],
+       */
+      const PLACE_ALIASES = {
+        "entrance": ["entrance", "entry", "main door", "front door", "door"],
+        "corridor": ["corridor", "hall", "hallway", "passage", "aisle", "lobby"],
+        "kitchen": ["kitchen", "pantry", "canteen", "cafeteria", "dining"],
+        "toilet": ["toilet", "washroom", "restroom", "bathroom", "lavatory", "wc"],
+        "stairs area": ["stairs area", "stairs", "staircase", "stairway", "stairwell", "steps"]
       };
-      awaitingDestination = false;
-      waitingForWalkFallback = false;
-      isSeekingQR = false;
-      updateTaskBadge();
 
-      const firstStep = activeTask.steps[0].instruction;
-      statusText.textContent = firstStep;
-      speak(firstStep);
-    }
-
-    function onScanSuccess(decodedText) {
-      const now = Date.now();
-      const qrId = decodedText.trim().toLowerCase();
-
-      if (qrId === lastScannedCode && now - lastScanTime < 4000) return;
-      lastScannedCode = qrId;
-      lastScanTime = now;
-
-      playVibrate();
-      currentLocation = qrId;
-      waitingForWalkFallback = false;
-
-      // If user said "guide me" to find their starting QR code
-      if (isSeekingQR) {
-        isSeekingQR = false;
-        awaitingDestination = true;
-        statusText.textContent = `You are in ${qrId}. Where do you wanna go?`;
-        speak(`You are in ${qrId}. Where do you wanna go?`);
-        return;
-      }
-
-      // If a navigation task is active, verify checkpoint
-      if (activeTask) {
-        const expected = activeTask.steps[activeTask.stepIndex].expectedQR;
-
-        if (qrId === expected) {
-          if (activeTask.stepIndex === activeTask.steps.length - 1) {
-            const doneDest = activeTask.destination;
-            activeTask = null;
-            updateTaskBadge();
-            statusText.textContent = `Reached ${doneDest}!`;
-            speak(`You have reached ${doneDest}.`);
-          } else {
-            activeTask.stepIndex += 1;
-            updateTaskBadge();
-            const nextStep = activeTask.steps[activeTask.stepIndex].instruction;
-            statusText.textContent = nextStep;
-            speak(nextStep);
-          }
-        } else {
-          statusText.textContent = `Off route! Scanned ${qrId} instead of ${expected}`;
-          speak(`You scanned ${qrId}, which is not ${expected}. Say guide me to recalculate.`);
+      /**
+       * Multi-step navigation routes:
+       *   ROUTES[originPlace][destinationPlace] = [
+       *     { expectedQR: "checkpoint_id", instruction: "Voice instruction for this leg." },
+       *     ...
+       *   ]
+       *
+       * TO SWAP IN SPDC 1ST FLOOR ROUTES:
+       *   1. Update PLACE_ALIASES above with SPDC 1st floor room/junction names.
+       *   2. Replace the keys and step arrays below with your SPDC 1st floor
+       *      start -> destination step lists. Each intermediate junction should
+       *      be a step with `expectedQR` equal to that junction's QR code text,
+       *      and the final step should have `expectedQR` equal to the destination.
+       */
+      const ROUTES = {
+        "entrance": {
+          "corridor": [
+            { expectedQR: "corridor", instruction: "Walk straight 10 steps ahead into the corridor." }
+          ],
+          "kitchen": [
+            { expectedQR: "corridor", instruction: "Walk straight 10 steps into the corridor." },
+            { expectedQR: "kitchen", instruction: "Turn left in the corridor and walk 8 steps to the kitchen." }
+          ],
+          "toilet": [
+            { expectedQR: "corridor", instruction: "Walk straight 10 steps into the corridor." },
+            { expectedQR: "toilet", instruction: "Turn right in the corridor and walk 6 steps to the toilet." }
+          ],
+          "stairs area": [
+            { expectedQR: "corridor", instruction: "Walk straight 10 steps into the corridor." },
+            { expectedQR: "stairs area", instruction: "Continue straight to the end of the corridor to reach the stairs area." }
+          ]
+        },
+        "corridor": {
+          "entrance": [
+            { expectedQR: "entrance", instruction: "Walk straight 10 steps toward the main entrance." }
+          ],
+          "kitchen": [
+            { expectedQR: "kitchen", instruction: "Turn left and walk 8 steps to reach the kitchen." }
+          ],
+          "toilet": [
+            { expectedQR: "toilet", instruction: "Turn right and walk 6 steps to reach the toilet." }
+          ],
+          "stairs area": [
+            { expectedQR: "stairs area", instruction: "Walk straight to the end of the corridor to reach the stairs area." }
+          ]
+        },
+        "kitchen": {
+          "corridor": [
+            { expectedQR: "corridor", instruction: "Exit the kitchen and walk 8 steps back into the corridor." }
+          ],
+          "entrance": [
+            { expectedQR: "corridor", instruction: "Exit the kitchen into the corridor." },
+            { expectedQR: "entrance", instruction: "Turn right in the corridor and walk 10 steps to the entrance." }
+          ],
+          "toilet": [
+            { expectedQR: "corridor", instruction: "Exit the kitchen into the corridor." },
+            { expectedQR: "toilet", instruction: "Cross the corridor and walk 6 steps straight ahead to the toilet." }
+          ],
+          "stairs area": [
+            { expectedQR: "corridor", instruction: "Exit the kitchen into the corridor." },
+            { expectedQR: "stairs area", instruction: "Turn left and walk to the end of the corridor to reach the stairs area." }
+          ]
+        },
+        "toilet": {
+          "corridor": [
+            { expectedQR: "corridor", instruction: "Exit the toilet and walk 6 steps back into the corridor." }
+          ],
+          "entrance": [
+            { expectedQR: "corridor", instruction: "Exit the toilet into the corridor." },
+            { expectedQR: "entrance", instruction: "Turn left in the corridor and walk 10 steps to the entrance." }
+          ],
+          "kitchen": [
+            { expectedQR: "corridor", instruction: "Exit the toilet into the corridor." },
+            { expectedQR: "kitchen", instruction: "Cross the corridor and walk 8 steps straight ahead to the kitchen." }
+          ],
+          "stairs area": [
+            { expectedQR: "corridor", instruction: "Exit the toilet into the corridor." },
+            { expectedQR: "stairs area", instruction: "Turn right and walk to the end of the corridor to reach the stairs area." }
+          ]
+        },
+        "stairs area": {
+          "corridor": [
+            { expectedQR: "corridor", instruction: "Step away from the stairs and walk straight into the corridor." }
+          ],
+          "entrance": [
+            { expectedQR: "corridor", instruction: "Walk straight from the stairs area into the corridor." },
+            { expectedQR: "entrance", instruction: "Continue straight 10 steps down the corridor to reach the entrance." }
+          ],
+          "kitchen": [
+            { expectedQR: "corridor", instruction: "Walk from the stairs area into the corridor." },
+            { expectedQR: "kitchen", instruction: "Turn right in the corridor and walk 8 steps to the kitchen." }
+          ],
+          "toilet": [
+            { expectedQR: "corridor", instruction: "Walk from the stairs area into the corridor." },
+            { expectedQR: "toilet", instruction: "Turn left in the corridor and walk 6 steps to the toilet." }
+          ]
         }
-        return;
+      };
+
+      /* =======================================================================
+       * 2. DOM REFERENCES & APPLICATION STATE
+       * ======================================================================= */
+
+      const startScreen = document.getElementById("start-screen");
+      const startPrompt = document.getElementById("start-prompt");
+      const micPill = document.getElementById("mic-pill");
+      const statusTextEl = document.getElementById("status-text");
+      const aiBadgeEl = document.getElementById("ai-badge");
+      const taskBadgeEl = document.getElementById("task-badge");
+      const transcriptBadgeEl = document.getElementById("transcript-badge");
+      const cameraFrame = document.getElementById("camera-frame");
+      const cameraPlaceholder = document.getElementById("camera-placeholder");
+      const nativeVideo = document.getElementById("native-video");
+      const readerEl = document.getElementById("reader");
+      const overlayCanvas = document.getElementById("overlay-canvas");
+      const overlayCtx = overlayCanvas.getContext("2d");
+
+      const SpeechRecognitionAPI = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+      const state = {
+        hasActivatedOnce: false,
+        isListening: false,
+        isSpeaking: false,
+        utteranceSeq: 0,
+        speechBufferTimer: null,
+        speechFallbackTimer: null,
+        recognition: null,
+
+        cameraActive: false,
+        decoderMode: null, // "native" | "html5"
+        mediaStream: null,
+        barcodeDetector: null,
+        html5QrCode: null,
+        nativeScanTimer: null,
+        isDecodingFrame: false,
+
+        onnxSession: null,
+        onnxLoading: false,
+        spotterTimer: null,
+        spotterBusy: false,
+        spotterMode: null, // null | "locate" | "arrival"
+        spotterHadQR: false,
+        lastSpotterGuidance: "",
+        lastSpotterSpokenAt: 0,
+
+        currentLocation: null,
+        statedLocationUnverified: null,
+        awaitingDestination: false,
+        targetDestination: null,
+        activeRoute: null,
+        currentStepIndex: 0,
+
+        lastDecodedText: "",
+        lastDecodedAt: 0
+      };
+
+      // Offscreen canvas for YOLOv8n 640x640 preprocessing
+      const yoloCanvas = document.createElement("canvas");
+      yoloCanvas.width = 640;
+      yoloCanvas.height = 640;
+      const yoloCtx = yoloCanvas.getContext("2d", { willReadFrequently: true });
+
+      // Configure ONNX Runtime WebAssembly asset path to match CDN version
+      if (window.ort && ort.env && ort.env.wasm) {
+        ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/";
+        if (!window.crossOriginIsolated) {
+          ort.env.wasm.numThreads = 1;
+        }
       }
 
-      // No active task: announce location
-      statusText.textContent = `You are in ${qrId}`;
-      speak(`You are in ${qrId}.`);
-    }
+      /* =======================================================================
+       * 3. UI & ACCESSIBILITY HELPERS
+       * ======================================================================= */
 
-    // Load the .onnx YOLOv8n QR detection model once when camera starts
-    async function loadQrAiModel() {
-      if (aiModelReady || !window.ort) return;
-      try {
-        aiSession = await ort.InferenceSession.create("./qr-detector.onnx", {
-          executionProviders: ["webgpu", "wasm"]
-        });
-        aiModelReady = true;
-        aiBadge.style.display = "inline-block";
-        aiBadge.textContent = "AI Spotter: Loaded (YOLOv8)";
-        console.log("NaVI AI QR Spotter loaded.");
-      } catch (err) {
-        aiBadge.style.display = "inline-block";
-        aiBadge.textContent = "AI Spotter: Off (using BarcodeDetector)";
-        console.log("AI model not found or failed to load:", err);
-      }
-    }
-
-    // Convert current video frame -> [1, 3, 640, 640] Float32 tensor
-    function prepareAiInput(videoEl) {
-      aiCtx.drawImage(videoEl, 0, 0, AI_INPUT_SIZE, AI_INPUT_SIZE);
-      const { data } = aiCtx.getImageData(0, 0, AI_INPUT_SIZE, AI_INPUT_SIZE);
-
-      const size = AI_INPUT_SIZE * AI_INPUT_SIZE;
-      const float32Data = new Float32Array(3 * size);
-
-      for (let i = 0; i < size; i++) {
-        float32Data[i] = data[i * 4] / 255.0;             // R
-        float32Data[size + i] = data[i * 4 + 1] / 255.0;    // G
-        float32Data[2 * size + i] = data[i * 4 + 2] / 255.0; // B
+      function setStatus(text) {
+        statusTextEl.textContent = text;
       }
 
-      return new ort.Tensor("float32", float32Data, [1, 3, AI_INPUT_SIZE, AI_INPUT_SIZE]);
-    }
+      function setAIBadge(statusText) {
+        aiBadgeEl.textContent = `AI Spotter: ${statusText}`;
+      }
 
-    // Stage 1: AI Spotter runs at ~2 FPS ONLY when actively seeking a QR code
-    function startAiSpotterLoop() {
-      if (aiLoopId) return;
+      /* =======================================================================
+       * 3B. BOUNDING-BOX & CENTER-GUIDE OVERLAY CANVAS
+       * ======================================================================= */
 
-      aiLoopId = setInterval(async () => {
-        if (!cameraRunning || !aiModelReady || aiBusy) return;
-        if (!isSeekingQR && !waitingForWalkFallback) return;
+      function syncOverlaySize() {
+        const w = cameraFrame.clientWidth;
+        const h = cameraFrame.clientHeight;
+        if (w > 0 && h > 0 && (overlayCanvas.width !== w || overlayCanvas.height !== h)) {
+          overlayCanvas.width = w;
+          overlayCanvas.height = h;
+        }
+      }
 
-        const videoEl = usingNativeDetector
-          ? nativeVideo
-          : readerEl.querySelector("video");
-        if (!videoEl || videoEl.readyState < 2) return;
+      function clearOverlay() {
+        syncOverlaySize();
+        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      }
 
-        aiBusy = true;
+      /**
+       * Draws the center alignment guide line (and 35%-65% sweet-spot zone)
+       * on top of the live camera preview, plus the YOLOv8n bounding box if
+       * a QR code is currently detected.
+       */
+      function drawOverlay(det = null) {
+        if (!state.cameraActive) {
+          clearOverlay();
+          return;
+        }
+
+        syncOverlaySize();
+        const cw = overlayCanvas.width;
+        const ch = overlayCanvas.height;
+        overlayCtx.clearRect(0, 0, cw, ch);
+
+        // 1. Center guide line & left/right alignment bounds (0.35 .. 0.65)
+        overlayCtx.save();
+        overlayCtx.strokeStyle = "rgba(255, 214, 10, 0.75)";
+        overlayCtx.lineWidth = 2;
+        overlayCtx.setLineDash([8, 6]);
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(cw * 0.5, 0);
+        overlayCtx.lineTo(cw * 0.5, ch);
+        overlayCtx.stroke();
+
+        // Subtle target zone markers for xRatio 0.35 and 0.65
+        overlayCtx.strokeStyle = "rgba(255, 214, 10, 0.3)";
+        overlayCtx.lineWidth = 1.5;
+        overlayCtx.setLineDash([4, 6]);
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(cw * 0.35, 0);
+        overlayCtx.lineTo(cw * 0.35, ch);
+        overlayCtx.moveTo(cw * 0.65, 0);
+        overlayCtx.lineTo(cw * 0.65, ch);
+        overlayCtx.stroke();
+
+        // Small center crosshair reticle
+        overlayCtx.setLineDash([]);
+        overlayCtx.strokeStyle = "rgba(255, 214, 10, 0.9)";
+        overlayCtx.lineWidth = 2;
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(cw * 0.5 - 12, ch * 0.5);
+        overlayCtx.lineTo(cw * 0.5 + 12, ch * 0.5);
+        overlayCtx.stroke();
+        overlayCtx.restore();
+
+        // 2. YOLOv8n detected bounding box (mapped accurately for object-fit: cover)
+        if (!det) return;
+
+        const video = getActiveVideoElement();
+        let drawX = (det.xRatio - det.wRatio / 2) * cw;
+        let drawY = (det.yRatio - det.hRatio / 2) * ch;
+        let drawW = det.wRatio * cw;
+        let drawH = det.hRatio * ch;
+
+        if (video && video.videoWidth > 0 && video.videoHeight > 0) {
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          const coverScale = Math.max(cw / vw, ch / vh);
+          const renderedW = vw * coverScale;
+          const renderedH = vh * coverScale;
+          const offsetX = (cw - renderedW) / 2;
+          const offsetY = (ch - renderedH) / 2;
+
+          drawX = offsetX + (det.xRatio - det.wRatio / 2) * renderedW;
+          drawY = offsetY + (det.yRatio - det.hRatio / 2) * renderedH;
+          drawW = det.wRatio * renderedW;
+          drawH = det.hRatio * renderedH;
+        }
+
+        overlayCtx.save();
+        overlayCtx.strokeStyle = "#ffd60a";
+        overlayCtx.lineWidth = 3;
+        overlayCtx.fillStyle = "rgba(255, 214, 10, 0.14)";
+        overlayCtx.fillRect(drawX, drawY, drawW, drawH);
+        overlayCtx.strokeRect(drawX, drawY, drawW, drawH);
+
+        // Label badge above bounding box for sighted helpers / debugging
+        const label = `QR ${(det.conf * 100).toFixed(0)}% | x:${det.xRatio.toFixed(2)} sz:${det.sizeRatio.toFixed(2)}`;
+        overlayCtx.font = "bold 13px system-ui, sans-serif";
+        const textWidth = overlayCtx.measureText(label).width;
+        const labelX = Math.max(4, Math.min(drawX, cw - textWidth - 14));
+        const labelY = drawY > 24 ? drawY - 22 : drawY + 4;
+
+        overlayCtx.fillStyle = "#ffd60a";
+        overlayCtx.fillRect(labelX, labelY, textWidth + 10, 20);
+        overlayCtx.fillStyle = "#000000";
+        overlayCtx.fillText(label, labelX + 5, labelY + 14);
+        overlayCtx.restore();
+      }
+
+      function updateTaskBadge() {
+        if (state.targetDestination && state.activeRoute && state.activeRoute[state.currentStepIndex]) {
+          const nextQR = state.activeRoute[state.currentStepIndex].expectedQR;
+          taskBadgeEl.textContent = `Task: → ${state.targetDestination} (next QR: ${nextQR})`;
+        } else {
+          taskBadgeEl.textContent = "Task: None";
+        }
+      }
+
+      function setTranscript(text) {
+        transcriptBadgeEl.textContent = `Heard: "${text}"`;
+      }
+
+      function updateMicUI() {
+        if (state.isListening) {
+          micPill.textContent = "Mic: Listening";
+          micPill.classList.add("active");
+        } else {
+          micPill.textContent = "Mic: Off";
+          micPill.classList.remove("active");
+        }
+      }
+
+      /* =======================================================================
+       * 4. SPEECH SYNTHESIS (WITH ECHO PREVENTION: isSpeaking + 350ms BUFFER)
+       * ======================================================================= */
+
+      function speak(text, { interrupt = true } = {}) {
+        if (!("speechSynthesis" in window)) {
+          setStatus(text);
+          return;
+        }
+
+        const mySeq = ++state.utteranceSeq;
+        clearTimeout(state.speechBufferTimer);
+        clearTimeout(state.speechFallbackTimer);
+
+        // Mark speaking immediately so mic never hears NaVI's own voice
+        state.isSpeaking = true;
+
+        if (interrupt) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch (_) {}
+        }
+
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = "en-US";
+        utterance.rate = 1.0;
+        utterance.pitch = 1.0;
+
+        const finishSpeaking = () => {
+          if (mySeq !== state.utteranceSeq) return;
+          clearTimeout(state.speechFallbackTimer);
+          clearTimeout(state.speechBufferTimer);
+          // 350ms acoustic echo guard buffer after speech ends
+          state.speechBufferTimer = setTimeout(() => {
+            if (mySeq === state.utteranceSeq) {
+              state.isSpeaking = false;
+            }
+          }, 350);
+        };
+
+        utterance.onend = finishSpeaking;
+        utterance.onerror = finishSpeaking;
+
+        // Safety timeout in case a mobile WebView drops the onend event
+        const estimatedMs = Math.min(18000, Math.max(3000, text.length * 110));
+        state.speechFallbackTimer = setTimeout(finishSpeaking, estimatedMs);
+
         try {
-          const inputTensor = prepareAiInput(videoEl);
-          const feeds = { [aiSession.inputNames[0]]: inputTensor };
-          const results = await aiSession.run(feeds);
-          const output = results[aiSession.outputNames[0]].data;
+          window.speechSynthesis.speak(utterance);
+        } catch (_) {
+          finishSpeaking();
+        }
+      }
 
-          // Parse YOLOv8 output [1, 5, 8400] (cx, cy, w, h, confidence)
-          const numBoxes = 8400;
-          let bestConf = 0.45;
-          let bestBox = null;
+      /* =======================================================================
+       * 5. PLACE & INTENT PARSING
+       * ======================================================================= */
 
-          for (let i = 0; i < numBoxes; i++) {
-            const conf = output[4 * numBoxes + i];
+      function extractPlaceFromText(rawText) {
+        if (!rawText) return null;
+        const cleaned = rawText
+          .toLowerCase()
+          .replace(/[^\w\s]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+
+        // Build flattened list sorted by alias length descending to match specific phrases first
+        const entries = [];
+        for (const [canonical, aliases] of Object.entries(PLACE_ALIASES)) {
+          entries.push({ canonical, alias: canonical.toLowerCase() });
+          for (const alias of aliases) {
+            entries.push({ canonical, alias: alias.toLowerCase() });
+          }
+        }
+        entries.sort((a, b) => b.alias.length - a.alias.length);
+
+        for (const { canonical, alias } of entries) {
+          const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const regex = new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, "i");
+          if (regex.test(cleaned)) {
+            return canonical;
+          }
+        }
+        return null;
+      }
+
+      function parseQRPlace(decodedText) {
+        const raw = (decodedText || "").trim();
+        // Support JSON QR payloads like {"place":"corridor"} if used
+        if (raw.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(raw);
+            const candidate = parsed.place || parsed.location || parsed.room || parsed.id || raw;
+            return extractPlaceFromText(String(candidate)) || String(candidate).trim().toLowerCase();
+          } catch (_) {}
+        }
+        // Support key=value payloads like place=corridor
+        if (raw.includes("=")) {
+          const afterEq = raw.split("=").pop();
+          const matched = extractPlaceFromText(afterEq);
+          if (matched) return matched;
+        }
+        return extractPlaceFromText(raw) || raw.toLowerCase();
+      }
+
+      /* =======================================================================
+       * 6. STAGE 1 — AI QR SPOTTER (YOLOv8n VIA ONNX RUNTIME WEB)
+       * ======================================================================= */
+
+      async function loadYoloModel() {
+        if (state.onnxSession) {
+          setAIBadge("Loaded (YOLOv8)");
+          return state.onnxSession;
+        }
+        if (state.onnxLoading || !window.ort) {
+          if (!window.ort) setAIBadge("Off (ORT unavailable)");
+          return null;
+        }
+
+        state.onnxLoading = true;
+        setAIBadge("Loading YOLOv8...");
+
+        try {
+          let session = null;
+          try {
+            session = await ort.InferenceSession.create("./qr-detector.onnx", {
+              executionProviders: ["webgpu", "wasm"]
+            });
+          } catch (webgpuErr) {
+            console.warn("WebGPU/WASM init fallback to WASM only:", webgpuErr);
+            session = await ort.InferenceSession.create("./qr-detector.onnx", {
+              executionProviders: ["wasm"]
+            });
+          }
+          state.onnxSession = session;
+          if (state.cameraActive) {
+            setAIBadge("Loaded (YOLOv8)");
+          } else {
+            setAIBadge("Off");
+          }
+          return session;
+        } catch (err) {
+          console.error("Failed to load ./qr-detector.onnx:", err);
+          setAIBadge("Off (model missing)");
+          return null;
+        } finally {
+          state.onnxLoading = false;
+        }
+      }
+
+      function getActiveVideoElement() {
+        if (state.decoderMode === "native") {
+          return nativeVideo;
+        }
+        return readerEl.querySelector("video");
+      }
+
+      function stopSpotterLoop() {
+        state.spotterMode = null;
+        state.spotterHadQR = false;
+        state.lastSpotterGuidance = "";
+        if (state.spotterTimer) {
+          clearInterval(state.spotterTimer);
+          state.spotterTimer = null;
+        }
+        // Keep center guide line if camera stays active; clear any stale bounding box
+        if (state.cameraActive) {
+          drawOverlay(null);
+        } else {
+          clearOverlay();
+        }
+      }
+
+      function startSpotterLoop(mode) {
+        stopSpotterLoop();
+        state.spotterMode = mode; // "locate" | "arrival"
+        state.spotterHadQR = false;
+        state.lastSpotterGuidance = "";
+        state.lastSpotterSpokenAt = Date.now();
+
+        // Run ~1500ms interval ONLY while seeking a QR code to avoid mobile CPU lag
+        state.spotterTimer = setInterval(runSpotterTick, 1500);
+      }
+
+      async function beginQRSeek(mode, pendingStatus) {
+        stopSpotterLoop();
+        // Reset cooldown so a QR already in front of the camera can be decoded right away
+        state.lastDecodedText = "";
+        state.lastDecodedAt = 0;
+        state.spotterMode = mode;
+        setStatus(pendingStatus);
+
+        // Give Stage 2 decoder one quick check before announcing "I don't see any QR code"
+        if (state.decoderMode === "native" && state.barcodeDetector && nativeVideo.readyState >= 2) {
+          try {
+            const barcodes = await state.barcodeDetector.detect(nativeVideo);
+            if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+              handleDecodedQR(barcodes[0].rawValue);
+              return;
+            }
+          } catch (_) {}
+        } else {
+          await new Promise((r) => setTimeout(r, 450));
+        }
+
+        // If a QR was already decoded during the check, spotterMode is now null
+        if (state.spotterMode !== mode || !state.cameraActive) return;
+
+        speak("I don't see any QR code. Try to move your camera.");
+        startSpotterLoop(mode);
+      }
+
+      /**
+       * Parses YOLOv8n ONNX output tensor of shape [1, 5, 8400]
+       * where the 5 channels are (cx, cy, w, h, confidence).
+       */
+      function parseYoloOutput(outputTensor) {
+        const data = outputTensor.data;
+        const dims = outputTensor.dims; // Expected [1, 5, 8400]
+        const CONF_THRESHOLD = 0.45;
+
+        let bestConf = 0;
+        let bestCx = 0;
+        let bestCy = 0;
+        let bestW = 0;
+        let bestH = 0;
+
+        if (dims.length === 3 && dims[1] === 5) {
+          // Layout: [1, 5, 8400] -> rows are cx, cy, w, h, confidence
+          const numAnchors = dims[2];
+          for (let i = 0; i < numAnchors; i++) {
+            const conf = data[4 * numAnchors + i];
             if (conf > bestConf) {
               bestConf = conf;
-              bestBox = {
-                cx: output[0 * numBoxes + i],
-                cy: output[1 * numBoxes + i],
-                w: output[2 * numBoxes + i],
-                h: output[3 * numBoxes + i]
-              };
+              bestCx = data[0 * numAnchors + i];
+              bestCy = data[1 * numAnchors + i];
+              bestW = data[2 * numAnchors + i];
+              bestH = data[3 * numAnchors + i];
             }
+          }
+        } else if (dims.length === 3 && dims[2] === 5) {
+          // Alternate layout: [1, 8400, 5]
+          const numAnchors = dims[1];
+          for (let i = 0; i < numAnchors; i++) {
+            const base = i * 5;
+            const conf = data[base + 4];
+            if (conf > bestConf) {
+              bestConf = conf;
+              bestCx = data[base];
+              bestCy = data[base + 1];
+              bestW = data[base + 2];
+              bestH = data[base + 3];
+            }
+          }
+        }
+
+        if (bestConf < CONF_THRESHOLD) return null;
+
+        // Normalize coordinates if model outputs 0..640 pixel units
+        const isPixelScale = bestCx > 1.5 || bestCy > 1.5 || bestW > 1.5 || bestH > 1.5;
+        const scale = isPixelScale ? 640 : 1;
+
+        const wRatio = bestW / scale;
+        const hRatio = bestH / scale;
+
+        return {
+          xRatio: bestCx / scale,
+          yRatio: bestCy / scale,
+          wRatio,
+          hRatio,
+          sizeRatio: Math.max(wRatio, hRatio),
+          conf: bestConf
+        };
+      }
+
+      /**
+       * Stage 1 YOLOv8n Spotter Loop (~1500ms interval when actively seeking QR):
+       * - Converts live video frame -> [1, 3, 640, 640] Float32 normalized [0..1]
+       * - Updates overlay bounding box + center guide line
+       * - Speaks directional alignment guidance without overlapping NaVI speech
+       */
+      async function runSpotterTick() {
+        if (!state.cameraActive || !state.spotterMode) return;
+        if (state.spotterBusy || !state.onnxSession) return;
+
+        const video = getActiveVideoElement();
+        if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+
+        state.spotterBusy = true;
+        try {
+          yoloCtx.drawImage(video, 0, 0, 640, 640);
+          const rgba = yoloCtx.getImageData(0, 0, 640, 640).data;
+
+          const planeSize = 640 * 640;
+          const inputFloat = new Float32Array(3 * planeSize);
+          for (let i = 0; i < planeSize; i++) {
+            const idx = i * 4;
+            inputFloat[i] = rgba[idx] / 255.0;
+            inputFloat[planeSize + i] = rgba[idx + 1] / 255.0;
+            inputFloat[2 * planeSize + i] = rgba[idx + 2] / 255.0;
+          }
+
+          const inputTensor = new ort.Tensor("float32", inputFloat, [1, 3, 640, 640]);
+          const inputName = state.onnxSession.inputNames[0];
+          const results = await state.onnxSession.run({ [inputName]: inputTensor });
+
+          // Abort if mode changed while inference ran
+          if (!state.spotterMode || !state.cameraActive) return;
+
+          const outputName = state.onnxSession.outputNames[0];
+          const det = parseYoloOutput(results[outputName]);
+
+          // Always update visual overlay canvas even while speech is in cooldown
+          drawOverlay(det);
+
+          // Skip speaking while TTS is actively speaking to avoid clipping/echo
+          if (state.isSpeaking) return;
+
+          let guidance = "";
+          if (!det) {
+            const qrJustLeftFrame = state.spotterHadQR;
+            state.spotterHadQR = false;
+            guidance = qrJustLeftFrame
+              ? "Try to move your camera."
+              : "I don't see any QR code. Try to move your camera.";
+
+            const now = Date.now();
+            if (qrJustLeftFrame || now - state.lastSpotterSpokenAt >= 4500) {
+              setStatus(guidance);
+              speak(guidance);
+              state.lastSpotterGuidance = guidance;
+              state.lastSpotterSpokenAt = now;
+            }
+            return;
+          }
+
+          state.spotterHadQR = true;
+
+          if (det.xRatio < 0.35) {
+            guidance = "QR code is to your left.";
+          } else if (det.xRatio > 0.65) {
+            guidance = "QR code is to your right.";
+          } else if (det.sizeRatio < 0.25) {
+            guidance = "Go closer to the QR code.";
+          } else {
+            guidance = "Hold steady to scan.";
           }
 
           const now = Date.now();
-          if (bestBox && now - lastHintTime > 2200) {
-            lastHintTime = now;
-            const xRatio = bestBox.cx / AI_INPUT_SIZE;
-            const sizeRatio = bestBox.w / AI_INPUT_SIZE;
-
-            if (xRatio < 0.35) {
-              speak("Q R code spotted on your left. Turn left and walk closer.");
-            } else if (xRatio > 0.65) {
-              speak("Q R code spotted on your right. Turn right and walk closer.");
-            } else if (sizeRatio < 0.25) {
-              speak("Q R code ahead in the distance. Move forward.");
-            } else {
-              speak("Almost there. Hold steady to scan.");
-            }
+          if (guidance !== state.lastSpotterGuidance || now - state.lastSpotterSpokenAt >= 3500) {
+            setStatus(guidance);
+            speak(guidance);
+            state.lastSpotterGuidance = guidance;
+            state.lastSpotterSpokenAt = now;
           }
-        } catch (e) {
-          console.log("AI inference error:", e);
-        } finally {
-          aiBusy = false;
-        }
-      }, 500);
-    }
-
-    // Stage 2: Native HD full-frame BarcodeDetector loop (primary decoder + fallback hints)
-    function startNativeScanLoop() {
-      const detector = new BarcodeDetector({ formats: ["qr_code"] });
-
-      async function scanFrame() {
-        if (!cameraRunning || !usingNativeDetector) return;
-
-        if (nativeVideo.readyState >= 2) {
-          try {
-            const barcodes = await detector.detect(nativeVideo);
-            const now = Date.now();
-
-            if (barcodes.length > 0) {
-              const first = barcodes[0];
-
-              if (first.rawValue && first.rawValue.trim() !== "") {
-                onScanSuccess(first.rawValue);
-              } else if (
-                (isSeekingQR || waitingForWalkFallback) &&
-                !aiModelReady &&
-                now - lastHintTime > 2200
-              ) {
-                lastHintTime = now;
-                const box = first.boundingBox;
-                const centerX = box.x + box.width / 2;
-                const xRatio = centerX / nativeVideo.videoWidth;
-                const sizeRatio = box.width / nativeVideo.videoWidth;
-
-                if (xRatio < 0.35) {
-                  speak("Q R code on your left. Turn slightly left and move closer.");
-                } else if (xRatio > 0.65) {
-                  speak("Q R code on your right. Turn slightly right and move closer.");
-                } else if (sizeRatio < 0.25) {
-                  speak("Q R code ahead. Approach closer.");
-                }
-              }
-            } else if (
-              (isSeekingQR || waitingForWalkFallback) &&
-              now - seekStartTime > 3000 &&
-              now - lastNoQrPromptTime > 4500
-            ) {
-              lastNoQrPromptTime = now;
-              speak("Try moving your camera around slowly.");
-            }
-          } catch (e) {}
-        }
-
-        nativeLoopId = setTimeout(scanFrame, 120);
-      }
-
-      scanFrame();
-    }
-
-    async function startCamera() {
-      if (cameraRunning) {
-        statusText.textContent = "Camera is already started";
-        speak("Camera started.");
-        return;
-      }
-
-      // Priority 1: Native BarcodeDetector with HD full-frame video & continuous autofocus
-      if ("BarcodeDetector" in window) {
-        try {
-          nativeStream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { ideal: "environment" },
-              width: { ideal: 1920, min: 1280 },
-              height: { ideal: 1080, min: 720 },
-              focusMode: "continuous"
-            },
-            audio: false
-          });
-
-          const [track] = nativeStream.getVideoTracks();
-          if (track && track.getCapabilities) {
-            const caps = track.getCapabilities();
-            if (caps.focusMode && caps.focusMode.includes("continuous")) {
-              try {
-                await track.applyConstraints({
-                  advanced: [{ focusMode: "continuous" }]
-                });
-              } catch (e) {}
-            }
-          }
-
-          nativeVideo.srcObject = nativeStream;
-          nativeVideo.style.display = "block";
-          readerEl.style.display = "none";
-          cameraRunning = true;
-          usingNativeDetector = true;
-          statusText.textContent = "HD Camera started (native). Say 'Guide me'.";
-          speak("Camera started.");
-          startNativeScanLoop();
-          loadQrAiModel().then(() => startAiSpotterLoop());
-          return;
         } catch (err) {
-          console.log("Native camera fallback to html5-qrcode:", err);
+          console.warn("YOLOv8n spotter tick error:", err);
+        } finally {
+          state.spotterBusy = false;
         }
       }
 
-      // Priority 2: Fallback html5-qrcode (full frame, no small qrbox crop)
-      try {
-        if (!html5QrCode) {
-          html5QrCode = new Html5Qrcode("reader", {
-            experimentalFeatures: { useBarCodeDetectorIfSupported: true }
-          });
+      /* =======================================================================
+       * 7. STAGE 2 — DUAL QR DECODING (NATIVE BarcodeDetector + html5-qrcode)
+       * ======================================================================= */
+
+      async function applyContinuousFocusSafely(track) {
+        if (!track || typeof track.getCapabilities !== "function") return;
+        try {
+          const caps = track.getCapabilities();
+          if (caps && Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+            await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+          }
+        } catch (_) {
+          // Safely ignore if unsupported on device
         }
-        readerEl.style.display = "block";
+      }
+
+      async function supportsNativeQRDetector() {
+        if (!("BarcodeDetector" in window)) return false;
+        try {
+          if (typeof BarcodeDetector.getSupportedFormats === "function") {
+            const formats = await BarcodeDetector.getSupportedFormats();
+            return formats.includes("qr_code");
+          }
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      async function startCamera() {
+        if (state.cameraActive) {
+          speak("Camera is already on.");
+          return;
+        }
+
+        if (!window.isSecureContext) {
+          const msg = "Camera requires HTTPS or localhost.";
+          setStatus(msg);
+          speak(msg);
+          return;
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          const msg = "Camera API is not supported on this browser.";
+          setStatus(msg);
+          speak(msg);
+          return;
+        }
+
+        setStatus("Starting camera...");
+        cameraPlaceholder.style.display = "none";
+
+        // Load YOLOv8n once when camera starts
+        loadYoloModel();
+
+        try {
+          const useNative = await supportsNativeQRDetector();
+
+          if (useNative) {
+            state.decoderMode = "native";
+            readerEl.style.display = "none";
+            nativeVideo.style.display = "block";
+
+            // Safe 1280x720 rear-camera constraints (do NOT put focusMode here;
+            // some mobile devices reject getUserMedia if focusMode is forced upfront)
+            const stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: { ideal: "environment" },
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
+              },
+              audio: false
+            });
+
+            state.mediaStream = stream;
+            nativeVideo.muted = true;
+            nativeVideo.playsInline = true;
+            nativeVideo.srcObject = stream;
+            // Always call play() immediately after assigning srcObject so preview never stays blank
+            await nativeVideo.play();
+
+            // Safely enable continuous autofocus after stream starts, if supported
+            const [track] = stream.getVideoTracks();
+            await applyContinuousFocusSafely(track);
+
+            state.barcodeDetector = new BarcodeDetector({ formats: ["qr_code"] });
+            state.cameraActive = true;
+            drawOverlay(null);
+            setStatus("Camera on. Say 'guide me' or 'I am at' a place.");
+            speak("Camera started.");
+
+            // Native full-frame QR scan loop every ~300ms
+            state.nativeScanTimer = setInterval(async () => {
+              if (!state.cameraActive || state.isDecodingFrame) return;
+              if (nativeVideo.readyState < 2 || nativeVideo.videoWidth === 0) return;
+
+              state.isDecodingFrame = true;
+              try {
+                const barcodes = await state.barcodeDetector.detect(nativeVideo);
+                if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                  handleDecodedQR(barcodes[0].rawValue);
+                }
+              } catch (_) {
+                // Ignore transient frame decode errors
+              } finally {
+                state.isDecodingFrame = false;
+              }
+            }, 300);
+          } else {
+            // Fallback: html5-qrcode (full frame, NO small qrbox crop)
+            if (!window.Html5Qrcode) {
+              throw new Error("html5-qrcode library not loaded.");
+            }
+            state.decoderMode = "html5";
+            nativeVideo.style.display = "none";
+            readerEl.style.display = "block";
+
+            state.html5QrCode = new Html5Qrcode("reader");
+            await state.html5QrCode.start(
+              { facingMode: "environment" },
+              { fps: 5 }, // Full-frame scan: no qrbox crop
+              (decodedText) => handleDecodedQR(decodedText),
+              () => {} // Ignore per-frame miss noise
+            );
+
+            state.cameraActive = true;
+            drawOverlay(null);
+
+            // Ensure inner video plays explicitly & attempt continuous autofocus safely
+            const fbVideo = readerEl.querySelector("video");
+            if (fbVideo) {
+              fbVideo.muted = true;
+              fbVideo.playsInline = true;
+              try { await fbVideo.play(); } catch (_) {}
+              if (fbVideo.srcObject) {
+                const [track] = fbVideo.srcObject.getVideoTracks();
+                await applyContinuousFocusSafely(track);
+              }
+            }
+
+            setStatus("Camera on. Say 'guide me' or 'I am at' a place.");
+            speak("Camera started.");
+          }
+        } catch (err) {
+          console.error("Camera start error:", err);
+          await stopCamera(true);
+          const msg = "Could not access the camera. Please allow camera permissions.";
+          setStatus(msg);
+          speak(msg);
+        }
+      }
+
+      async function stopCamera(silent = false) {
+        stopSpotterLoop();
+
+        if (state.nativeScanTimer) {
+          clearInterval(state.nativeScanTimer);
+          state.nativeScanTimer = null;
+        }
+        state.isDecodingFrame = false;
+        state.barcodeDetector = null;
+
+        if (state.mediaStream) {
+          state.mediaStream.getTracks().forEach((t) => t.stop());
+          state.mediaStream = null;
+        }
+        nativeVideo.srcObject = null;
         nativeVideo.style.display = "none";
 
-        await html5QrCode.start(
-          { facingMode: "environment" },
-          {
-            fps: 15,
-            videoConstraints: {
-              facingMode: { ideal: "environment" },
-              width: { ideal: 1280 },
-              height: { ideal: 720 }
-            }
-          },
-          onScanSuccess
-        );
-        cameraRunning = true;
-        usingNativeDetector = false;
-        statusText.textContent = "Camera started. Say 'Guide me' to scan.";
-        speak("Camera started.");
-        loadQrAiModel().then(() => startAiSpotterLoop());
-      } catch (err) {
-        readerEl.style.display = "none";
-        statusText.textContent = "Camera permission denied or unavailable";
-        speak("Could not start camera.");
-      }
-    }
-
-    async function stopCamera(messageText, statusLabel) {
-      if (aiLoopId) {
-        clearInterval(aiLoopId);
-        aiLoopId = null;
-      }
-      if (nativeLoopId) {
-        clearTimeout(nativeLoopId);
-        nativeLoopId = null;
-      }
-      if (nativeStream) {
-        nativeStream.getTracks().forEach((t) => t.stop());
-        nativeStream = null;
-      }
-      nativeVideo.srcObject = null;
-      nativeVideo.style.display = "none";
-
-      if (html5QrCode && cameraRunning && !usingNativeDetector) {
-        try {
-          await html5QrCode.stop();
-        } catch (e) {}
-      }
-      readerEl.style.display = "none";
-      cameraRunning = false;
-      usingNativeDetector = false;
-      isSeekingQR = false;
-      waitingForWalkFallback = false;
-      statusText.textContent = statusLabel;
-      speak(messageText);
-    }
-
-    function initSpeechRecognition() {
-      const SpeechRecognition =
-        window.SpeechRecognition || window.webkitSpeechRecognition;
-
-      if (!SpeechRecognition) {
-        statusText.textContent = "Speech recognition not supported in this browser.";
-        speak("Speech recognition is not supported in this browser.");
-        return;
-      }
-
-      recognition = new SpeechRecognition();
-      recognition.lang = "en-US";
-      recognition.continuous = true;
-      recognition.interimResults = false;
-
-      recognition.onresult = (event) => {
-        const lastResult = event.results[event.results.length - 1];
-        const transcript = lastResult[0].transcript.trim().toLowerCase();
-        heardText.textContent = `Heard: "${transcript}"`;
-
-        if (transcript.includes("stop listening")) {
-          listeningActive = false;
-          recognition.stop();
-          statusText.textContent = "Stopped listening. Tap screen to resume.";
-          speak("Stopped listening. Tap the screen to start listening again.");
-        } else if (transcript.includes("stop my camera")) {
-          stopCamera("Camera stopped.", "Camera stopped");
-        } else if (
-          transcript.includes("don't start camera") ||
-          transcript.includes("dont start camera") ||
-          transcript.includes("do not start camera")
-        ) {
-          stopCamera("Camera not started.", "Camera not started");
-        } else if (transcript.includes("start my camera")) {
-          startCamera();
-        } else if (
-          transcript.includes("i have done walking") ||
-          transcript.includes("done walking")
-        ) {
-          if (activeTask) {
-            waitingForWalkFallback = true;
-            seekStartTime = Date.now();
-            lastNoQrPromptTime = 0;
-            lastScannedCode = "";
-            statusText.textContent = "Try moving around camera to find QR code...";
-            speak("Try moving around camera.");
-          } else {
-            speak("No navigation task is active right now.");
-          }
-        } else if (transcript.includes("guide me")) {
-          if (!cameraRunning) {
-            speak("Camera is off. Please say start my camera first.");
-          } else if (!currentLocation) {
-            isSeekingQR = true;
-            seekStartTime = Date.now();
-            lastNoQrPromptTime = 0;
-            lastScannedCode = "";
-            statusText.textContent = "Searching for QR code...";
-            speak("Searching for a Q R code. Hold your phone straight ahead.");
-          } else {
-            isSeekingQR = false;
-            awaitingDestination = true;
-            activeTask = null;
-            updateTaskBadge();
-            statusText.textContent = "Where do you wanna go?";
-            speak("Where do you wanna go?");
-          }
-        } else if (awaitingDestination) {
-          const knownRooms = ["kitchen", "toilet", "entrance", "corridor"];
-          const matchedRoom = knownRooms.find((room) => transcript.includes(room));
-          if (matchedRoom) {
-            startNavigationTask(matchedRoom);
-          } else {
-            speak("I didn't catch the room name. Please say kitchen, toilet, or entrance.");
-          }
-        }
-      };
-
-      recognition.onend = () => {
-        if (listeningActive) {
+        if (state.html5QrCode) {
           try {
-            recognition.start();
-          } catch (e) {}
+            if (state.html5QrCode.isScanning) {
+              await state.html5QrCode.stop();
+            }
+            await state.html5QrCode.clear();
+          } catch (_) {}
+          state.html5QrCode = null;
         }
-      };
+        readerEl.style.display = "none";
 
-      recognition.onerror = (event) => {
-        console.log("Speech error:", event.error);
-      };
+        state.cameraActive = false;
+        state.decoderMode = null;
+        clearOverlay();
+        cameraPlaceholder.style.display = "block";
+        setAIBadge("Off");
 
-      recognition.start();
-    }
-
-    window.addEventListener("load", () => {
-      speak("Welcome to NaVI. Tap on screen to start listening.");
-    });
-
-    startScreen.addEventListener("click", () => {
-      if (listeningActive) return;
-      listeningActive = true;
-
-      if (!started) {
-        started = true;
-        statusText.textContent = "Listening... Do you wanna start camera?";
-        speak("Do you wanna start camera?", () => {
-          if (listeningActive) initSpeechRecognition();
-        });
-      } else {
-        statusText.textContent = "Listening resumed";
-        speak("Listening resumed.", () => {
-          if (listeningActive) initSpeechRecognition();
-        });
+        if (!silent) {
+          setStatus("Camera stopped.");
+          speak("Camera stopped.");
+        }
       }
-    });
-  </script>
 
+      /* =======================================================================
+       * 8. QR DECODE HANDLER & NAVIGATION STATE MACHINE
+       * ======================================================================= */
+
+      function speakRouteInstructions(destination, steps) {
+        const combined = steps.map((s) => s.instruction).join(" ");
+        const msg = `Route to ${destination}. ${combined} Say 'done walking' when you arrive.`;
+        setStatus(`→ ${destination}: ${steps[0].instruction}`);
+        speak(msg);
+      }
+
+      function startRouteTo(destination) {
+        if (!state.currentLocation) {
+          speak("I don't know your current location yet.");
+          return;
+        }
+
+        if (destination === state.currentLocation) {
+          state.awaitingDestination = false;
+          speak(`You are already at ${destination}.`);
+          return;
+        }
+
+        const route = ROUTES[state.currentLocation] && ROUTES[state.currentLocation][destination];
+        if (!route || route.length === 0) {
+          speak(`Sorry, I do not have a route from ${state.currentLocation} to ${destination}. Where else do you want to go?`);
+          return;
+        }
+
+        state.targetDestination = destination;
+        state.activeRoute = route;
+        state.currentStepIndex = 0;
+        state.awaitingDestination = false;
+        stopSpotterLoop();
+        updateTaskBadge();
+        speakRouteInstructions(destination, route);
+      }
+
+      function handleDecodedQR(rawText) {
+        if (!state.cameraActive || !rawText) return;
+
+        const now = Date.now();
+        // 4-second duplicate-scan cooldown
+        if (rawText === state.lastDecodedText && now - state.lastDecodedAt < 4000) {
+          return;
+        }
+        state.lastDecodedText = rawText;
+        state.lastDecodedAt = now;
+
+        // Haptic feedback
+        if (typeof navigator.vibrate === "function") {
+          try { navigator.vibrate(150); } catch (_) {}
+        }
+
+        const scannedPlace = parseQRPlace(rawText);
+
+        // 1. Arrival Verification ("I have done walking" / "done walking")
+        if (state.spotterMode === "arrival") {
+          stopSpotterLoop();
+          state.currentLocation = scannedPlace;
+          state.statedLocationUnverified = null;
+
+          if (scannedPlace === state.targetDestination) {
+            state.targetDestination = null;
+            state.activeRoute = null;
+            state.currentStepIndex = 0;
+            updateTaskBadge();
+            setStatus(`Arrived at ${scannedPlace}.`);
+            speak("You have reached correctly.");
+          } else {
+            const dest = state.targetDestination;
+            const reroute = ROUTES[scannedPlace] && ROUTES[scannedPlace][dest];
+            if (reroute && reroute.length > 0) {
+              state.activeRoute = reroute;
+              state.currentStepIndex = 0;
+              updateTaskBadge();
+              const combined = reroute.map((s) => s.instruction).join(" ");
+              const msg = `Mismatch. You are at ${scannedPlace}, not ${dest}. Rerouting to ${dest}. ${combined}`;
+              setStatus(`Rerouted from ${scannedPlace} → ${dest}`);
+              speak(msg);
+            } else {
+              setStatus(`Mismatch: at ${scannedPlace}, expected ${dest}`);
+              speak(`Mismatch. You are at ${scannedPlace}, not ${dest}. No route found from ${scannedPlace} to ${dest}.`);
+            }
+          }
+          return;
+        }
+
+        // 2. Case A — Locating User
+        if (state.spotterMode === "locate") {
+          stopSpotterLoop();
+          state.currentLocation = scannedPlace;
+          state.statedLocationUnverified = null;
+          state.awaitingDestination = true;
+          setStatus(`Located at ${scannedPlace}. Waiting for destination.`);
+          speak(`You are at ${scannedPlace}. Where do you want to go?`);
+          return;
+        }
+
+        // 3. Active Route — Silent Junction Verification & Off-route Check
+        if (state.activeRoute && state.targetDestination) {
+          const currentStep = state.activeRoute[state.currentStepIndex];
+
+          // If user stated location verbally (Case B) and walks straight past the first checkpoint, clear unverified flag
+          if (currentStep && scannedPlace === currentStep.expectedQR) {
+            state.statedLocationUnverified = null;
+            state.currentLocation = scannedPlace;
+
+            // Advance silently mid-route WITHOUT announcing the place name aloud
+            if (state.currentStepIndex < state.activeRoute.length - 1) {
+              state.currentStepIndex += 1;
+              updateTaskBadge();
+            }
+            return;
+          }
+
+          // Background Safety Cross-Check if user stated a wrong starting location (Case B)
+          if (state.statedLocationUnverified) {
+            const stated = state.statedLocationUnverified;
+            state.statedLocationUnverified = null;
+            if (scannedPlace === stated) {
+              speak(`Confirmed, you are at ${scannedPlace}.`);
+              return;
+            }
+            state.currentLocation = scannedPlace;
+            const reroute = ROUTES[scannedPlace] && ROUTES[scannedPlace][state.targetDestination];
+            if (reroute && reroute.length > 0) {
+              state.activeRoute = reroute;
+              state.currentStepIndex = 0;
+              updateTaskBadge();
+              const combined = reroute.map((s) => s.instruction).join(" ");
+              speak(`Correction, the QR code shows you are actually at ${scannedPlace}, not ${stated}. Rerouting to ${state.targetDestination}. ${combined}`);
+            } else {
+              speak(`Correction, the QR code shows you are actually at ${scannedPlace}, not ${stated}.`);
+            }
+            return;
+          }
+
+          // If user already reached target destination checkpoint mid-route, update silently until "done walking"
+          if (scannedPlace === state.targetDestination) {
+            state.currentLocation = scannedPlace;
+            state.currentStepIndex = state.activeRoute.length - 1;
+            updateTaskBadge();
+            return;
+          }
+
+          // Off-route! Speak up and reroute if possible
+          state.currentLocation = scannedPlace;
+          const dest = state.targetDestination;
+          const reroute = ROUTES[scannedPlace] && ROUTES[scannedPlace][dest];
+          if (reroute && reroute.length > 0) {
+            state.activeRoute = reroute;
+            state.currentStepIndex = 0;
+            updateTaskBadge();
+            const combined = reroute.map((s) => s.instruction).join(" ");
+            setStatus(`Off route at ${scannedPlace}. Rerouting → ${dest}`);
+            speak(`You are off route at ${scannedPlace}. Rerouting to ${dest}. ${combined}`);
+          } else {
+            setStatus(`Off route at ${scannedPlace}.`);
+            speak(`You are off route at ${scannedPlace}, and no route to ${dest} was found.`);
+          }
+          return;
+        }
+
+        // 4. Case B Background Safety Cross-Check (before destination is chosen)
+        if (state.statedLocationUnverified) {
+          const stated = state.statedLocationUnverified;
+          state.statedLocationUnverified = null;
+          if (scannedPlace === stated) {
+            setStatus(`Verified location: ${scannedPlace}`);
+            speak(`${scannedPlace} confirmed.`);
+          } else {
+            state.currentLocation = scannedPlace;
+            setStatus(`Location corrected to ${scannedPlace}`);
+            speak(`Correction, the QR code shows you are actually at ${scannedPlace}, not ${stated}.`);
+          }
+          return;
+        }
+
+        // 5. Idle camera passive scan (updates known location cleanly)
+        if (!state.currentLocation || state.currentLocation !== scannedPlace) {
+          state.currentLocation = scannedPlace;
+          state.awaitingDestination = true;
+          setStatus(`At ${scannedPlace}. Where do you want to go?`);
+          speak(`You are at ${scannedPlace}. Where do you want to go?`);
+        }
+      }
+
+      /* =======================================================================
+       * 9. VOICE COMMAND PROCESSING
+       * ======================================================================= */
+
+      function handleVoiceCommand(rawTranscript) {
+        const text = rawTranscript.trim().toLowerCase();
+
+        // Ignore tiny noise transcripts
+        if (text.length < 3) return;
+
+        setTranscript(rawTranscript.trim());
+
+        // Camera & Listening Controls
+        if (text.includes("stop listening")) {
+          pauseListening();
+          return;
+        }
+
+        if (text.includes("start camera") || text.includes("start my camera")) {
+          startCamera();
+          return;
+        }
+
+        if (text.includes("stop my camera") || text.includes("stop camera")) {
+          stopCamera(false);
+          return;
+        }
+
+        // Repeat current route step
+        if (text.includes("tell me the route again") || text.includes("repeat route") || text.includes("repeat the route")) {
+          if (state.activeRoute && state.activeRoute[state.currentStepIndex]) {
+            speak(state.activeRoute[state.currentStepIndex].instruction);
+          } else {
+            speak("There is no active route right now.");
+          }
+          return;
+        }
+
+        // Arrival verification
+        if (text.includes("done walking")) {
+          if (!state.cameraActive) {
+            speak("Please start the camera first.");
+            return;
+          }
+          if (!state.targetDestination) {
+            speak("You do not have an active destination.");
+            return;
+          }
+          beginQRSeek("arrival", "Verifying arrival... Look for QR code.");
+          return;
+        }
+
+        // Start guidance ("guide me")
+        if (text.includes("guide me")) {
+          if (!state.cameraActive) {
+            speak("Please start the camera first.");
+            return;
+          }
+          // Reset location & start Case A unless user specifies Case B
+          state.currentLocation = null;
+          state.statedLocationUnverified = null;
+          state.targetDestination = null;
+          state.activeRoute = null;
+          state.currentStepIndex = 0;
+          state.awaitingDestination = false;
+          updateTaskBadge();
+
+          beginQRSeek("locate", "Looking for a QR code...");
+          return;
+        }
+
+        // Case B: User states their current location (e.g. "I am at the stairs area")
+        if (
+          text.includes("i am at") ||
+          text.includes("i'm at") ||
+          text.includes("im at") ||
+          text.includes("my location is")
+        ) {
+          if (!state.cameraActive) {
+            speak("Please start the camera first.");
+            return;
+          }
+          const place = extractPlaceFromText(text);
+          if (!place) {
+            speak("I didn't catch that place name. Please say where you are again.");
+            return;
+          }
+
+          stopSpotterLoop();
+          state.currentLocation = place;
+          state.statedLocationUnverified = place;
+          state.targetDestination = null;
+          state.activeRoute = null;
+          state.currentStepIndex = 0;
+          state.awaitingDestination = true;
+          updateTaskBadge();
+
+          setStatus(`Stated location: ${place}. Waiting for destination.`);
+          speak(`You are at ${place}. Where do you want to go?`);
+          return;
+        }
+
+        // Destination selection (when prompted OR explicit "go to / take me to")
+        const explicitDestIntent =
+          text.includes("go to") ||
+          text.includes("take me to") ||
+          text.includes("navigate to") ||
+          text.includes("walk to");
+
+        if (state.awaitingDestination || (explicitDestIntent && state.currentLocation)) {
+          const dest = extractPlaceFromText(text);
+          if (dest) {
+            if (!state.cameraActive) {
+              speak("Please start the camera first.");
+              return;
+            }
+            startRouteTo(dest);
+            return;
+          } else if (state.awaitingDestination) {
+            speak("I didn't recognize that destination. Please say the room name again.");
+          }
+        }
+      }
+
+      /* =======================================================================
+       * 10. SPEECH RECOGNITION LIFECYCLE
+       * ======================================================================= */
+
+      function initRecognition() {
+        if (!SpeechRecognitionAPI) {
+          setStatus("Speech Recognition is not supported in this browser.");
+          return null;
+        }
+        const rec = new SpeechRecognitionAPI();
+        rec.lang = "en-US";
+        rec.continuous = true;
+        rec.interimResults = false;
+        rec.maxAlternatives = 1;
+
+        rec.onresult = (event) => {
+          // CRITICAL: Never hear NaVI's own voice echo
+          if (state.isSpeaking) return;
+
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const res = event.results[i];
+            if (!res.isFinal) continue;
+            const transcript = res[0].transcript || "";
+            if (transcript.trim().length < 3) continue;
+            handleVoiceCommand(transcript);
+          }
+        };
+
+        rec.onerror = (event) => {
+          if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+            state.isListening = false;
+            updateMicUI();
+            setStatus("Microphone permission denied.");
+            speak("Microphone permission was denied.");
+          }
+        };
+
+        rec.onend = () => {
+          if (state.isListening) {
+            // Keep continuous listening alive across browser auto-stops
+            setTimeout(() => {
+              if (!state.isListening) return;
+              try {
+                rec.start();
+              } catch (_) {}
+            }, 250);
+          }
+        };
+
+        return rec;
+      }
+
+      function startListening() {
+        if (!SpeechRecognitionAPI) {
+          setStatus("Speech Recognition not supported. Please use Chrome or Safari.");
+          speak("Speech recognition is not supported on this browser.");
+          return;
+        }
+
+        if (!state.recognition) {
+          state.recognition = initRecognition();
+        }
+
+        startScreen.classList.add("hidden");
+        state.isListening = true;
+        updateMicUI();
+
+        try {
+          state.recognition.start();
+        } catch (_) {
+          // Ignore if already started
+        }
+
+        if (!state.cameraActive) {
+          setStatus("Listening. Say 'start camera' to start the camera.");
+          speak("Say 'start camera' to start the camera.");
+        } else {
+          setStatus("Listening resumed.");
+          speak("Listening resumed.");
+        }
+        state.hasActivatedOnce = true;
+      }
+
+      function pauseListening() {
+        state.isListening = false;
+        updateMicUI();
+        if (state.recognition) {
+          try {
+            state.recognition.stop();
+          } catch (_) {}
+        }
+        startPrompt.textContent = "Listening paused. Tap anywhere to resume";
+        startScreen.classList.remove("hidden");
+        setStatus("Listening paused. Tap screen to resume.");
+        speak("Listening paused. Tap screen to resume.");
+      }
+
+      /* =======================================================================
+       * 11. BOOTSTRAP & TAP TARGET HANDLERS
+       * ======================================================================= */
+
+      function onStartScreenActivate(e) {
+        e.preventDefault();
+        startListening();
+      }
+
+      startScreen.addEventListener("click", onStartScreenActivate);
+      startScreen.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          onStartScreenActivate(e);
+        }
+      });
+
+      window.addEventListener("resize", () => {
+        if (state.cameraActive) {
+          drawOverlay(null);
+        }
+      });
+
+      window.addEventListener("load", () => {
+        updateTaskBadge();
+        setAIBadge("Off");
+        // Attempt launch prompt (some browsers require initial tap before audio)
+        speak("Click to start listening.", { interrupt: false });
+      });
+    })();
+  </script>
 </body>
 </html>
